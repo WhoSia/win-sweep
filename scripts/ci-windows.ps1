@@ -326,7 +326,7 @@ Invoke-Stage -Name 'Python unit tests (test_cleaner_core.py)' -Body {
     $text = (@($out) | ForEach-Object { "$_" }) -join "`n"
     Write-Host $text
     if ($code -ne 0) { throw "python unittest exited with $code" }
-    if ($text -notmatch '^OK') { throw 'python unittest did not print OK' }
+    if ($text -notmatch '(?m)^OK\s*$') { throw 'python unittest did not print OK' }
 }
 
 Invoke-Stage -Name 'Python syntax check (py_compile)' -Body {
