@@ -30,6 +30,7 @@ CLI examples
   python3 cleaner_core.py agent-sessions [--apply --archive-to clean.zip]      # v0.3 dry-run default
   python3 cleaner_core.py highlights --temp-root <dir> --json                  # v0.3 Brave SW + VS Temp
   python3 cleaner_core.py temp-clean --temp-root <dir> [--json]                # v0.4 TempClean plan (dry-run)
+  python3 cleaner_core.py hygiene [--apply] [--emit-scheduled-task-script]     # v0.4 Spotify/Brave/VS Temp
 """
 from __future__ import annotations
 
@@ -2440,7 +2441,220 @@ def render_temp_clean_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 8c. AgentSessions v0.3 (.claude / .codex session cleanup; dry-run default)
+# 8c. v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp)
+# ---------------------------------------------------------------------------
+
+DEFAULT_BRAVE_MAX_GB = 5.0
+DEFAULT_VS_HYGIENE_GIB = 2.0
+SPOTIFY_STORAGE_SIZE_VALUE = "512"
+SPOTIFY_STORAGE_NOTE = "2026 Spotify clients may ignore storage.size - treat the change as advisory."
+BRAVE_CACHE_DIRS = ("Service Worker\\CacheStorage", "Code Cache", "GPUCache", "Cache\\Cache_Data")
+BRAVE_UNTOUCHED = ("Login Data", "Cookies", "Bookmarks", "Extensions", "Local State")
+VS_HYGIENE_CAUSE = ("Visual Studio installer (setup.exe / vs_installer) extracts its payload into %TEMP% on "
+                    "each update or repair; interrupted runs leave several extraction folders behind.")
+VS_HYGIENE_RECOMMENDATION = ("Run: powershell -NoProfile -ExecutionPolicy Bypass -File .\\win-sweep.ps1 "
+                             "-Mode TempClean -Apply  (Recycle Bin default), or let the Visual Studio Installer "
+                             "finish and reboot.")
+_SPOTIFY_SIZE_RE = re.compile(r"(?m)^\s*storage\.size\s*=\s*(\S*)\s*$")
+
+
+def _vs_temp_hygiene(temp_root: str) -> dict:
+    folders: list[dict] = []
+    if temp_root and os.path.isdir(temp_root):
+        try:
+            with os.scandir(temp_root) as it:
+                entries = sorted(list(it), key=lambda x: x.name.lower())
+        except OSError:
+            entries = []
+        for e in entries:
+            try:
+                if _is_reparse_or_link(e) or not e.is_dir(follow_symlinks=False):
+                    continue
+                setup = os.path.join(e.path, "setup.exe")
+                is_vs = e.name.lower() == "vs" or (os.path.isfile(setup) and not os.path.islink(setup))
+                if not is_vs:
+                    continue
+                vm = _measure_agent_tree(e.path)
+                folders.append({"name": e.name, "path": e.path, "bytes": int(vm["bytes"]),
+                                "files": int(vm["files"])})
+            except OSError:
+                continue
+    folders.sort(key=lambda v: (-v["bytes"], v["name"].lower()))
+    return folders
+
+
+def analyze_hygiene(*, spotify_prefs: Optional[str] = None, brave_user_data: Optional[str] = None,
+                    temp_root: Optional[str] = None, brave_max_gb: float = DEFAULT_BRAVE_MAX_GB,
+                    vs_hygiene_gib: float = DEFAULT_VS_HYGIENE_GIB,
+                    brave_running: bool = False) -> dict:
+    """v0.4 -Mode Hygiene analysis (read-only). Only Spotify prefs can be written,
+    and only through execute_hygiene(apply=True) after a .bak backup."""
+    if spotify_prefs is None:
+        appdata = os.environ.get("APPDATA", "")
+        spotify_prefs = os.path.join(appdata, "Spotify", "prefs") if appdata else ""
+    if brave_user_data is None:
+        local = os.environ.get("LOCALAPPDATA", "")
+        brave_user_data = (os.path.join(local, "BraveSoftware", "Brave-Browser", "User Data", "Default")
+                           if local else "")
+    if temp_root is None:
+        temp_root = os.environ.get("TEMP") or tempfile.gettempdir()
+
+    sp = {"path": os.path.abspath(spotify_prefs) if spotify_prefs else "", "exists": False,
+          "current": "", "target": SPOTIFY_STORAGE_SIZE_VALUE, "ok": False, "changed": False,
+          "backup_path": "", "action": "none", "note": SPOTIFY_STORAGE_NOTE}
+    if sp["path"] and os.path.isfile(sp["path"]):
+        sp["exists"] = True
+        try:
+            with open(sp["path"], "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            text = ""
+        m = _SPOTIFY_SIZE_RE.search(text)
+        sp["current"] = m.group(1) if m else ""
+        sp["ok"] = sp["current"] == SPOTIFY_STORAGE_SIZE_VALUE
+        sp["action"] = "none" if sp["ok"] else "set_storage_size_512"
+
+    dirs: list[dict] = []
+    total = 0
+    for rel in BRAVE_CACHE_DIRS:
+        full = os.path.join(brave_user_data, *rel.split("\\")) if brave_user_data else ""
+        m = _measure_agent_tree(full) if full else {"exists": False, "bytes": 0, "files": 0}
+        b = int(m["bytes"])
+        total += b
+        dirs.append({"name": rel, "path": full, "exists": bool(m["exists"]), "bytes": b,
+                     "files": int(m.get("files", 0))})
+    limit_bytes = float(brave_max_gb) * GIB
+    warn = bool(total > limit_bytes and total > 0)
+    guidance = ""
+    if warn and brave_running:
+        guidance = ("Brave is running: quit Brave yourself (menu > Exit) before clearing cache; "
+                    "win-sweep never kills processes.")
+    elif warn:
+        guidance = ("Brave is not running: clear cache in Brave Settings > Privacy > Clear browsing data "
+                    "(Cached images and files) or remove only the listed cache folders.")
+    brave = {"path": brave_user_data, "exists": bool(total > 0), "total_bytes": total,
+             "total_gb": round(total / GIB, 4), "limit_gb": float(brave_max_gb), "warn": warn,
+             "running": bool(brave_running), "dirs": dirs, "untouched": list(BRAVE_UNTOUCHED),
+             "guidance": guidance, "alert": "SIZE_LIMIT" if warn else ""}
+
+    folders = _vs_temp_hygiene(temp_root)
+    vs_bytes = sum(f["bytes"] for f in folders)
+    vs_warn = bool(vs_bytes > float(vs_hygiene_gib) * GIB and vs_bytes > 0)
+    vs_temp = {"temp_root": temp_root, "folder_count": len(folders), "bytes": vs_bytes,
+               "gib": round(vs_bytes / GIB, 4), "limit_gib": float(vs_hygiene_gib),
+               "repeated": len(folders) >= 2, "warn": vs_warn,
+               "alert": "REPEATED_EXTRACTION" if vs_warn else "", "folders": folders,
+               "cause": VS_HYGIENE_CAUSE if vs_warn else "",
+               "recommendation": VS_HYGIENE_RECOMMENDATION if vs_warn else ""}
+    return {"mode": "Hygiene", "scanned_at": _iso_from_ts(time.time()), "dry_run": True,
+            "applied": False, "read_only": True, "spotify": sp, "brave": brave, "vs_temp": vs_temp,
+            "scheduled_task_script": "", "errors": [],
+            "note": "DRY-RUN - pass --apply to set Spotify storage.size=512 after a .bak backup. Brave and VS Temp stay report-only."}
+
+
+def execute_hygiene(plan: dict, *, apply: bool = False) -> dict:
+    """Apply only the safe action: Spotify prefs backup (.bak) then storage.size=512.
+    Brave cache/login/cookies/bookmarks/extensions and VS Temp are never touched."""
+    result = json.loads(json.dumps(plan))
+    result["applied"] = False
+    result["dry_run"] = True
+    if not apply:
+        return result
+    sp = result["spotify"]
+    if sp["exists"] and not sp["ok"]:
+        path = sp["path"]
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                text = fh.read()
+            backup = path + ".bak"
+            with open(backup, "w", encoding="utf-8", errors="replace", newline="") as fh:
+                fh.write(text)
+            if _SPOTIFY_SIZE_RE.search(text):
+                new_text = _SPOTIFY_SIZE_RE.sub("storage.size=" + SPOTIFY_STORAGE_SIZE_VALUE, text)
+            else:
+                sep = "" if (not text or text.endswith("\n")) else "\n"
+                new_text = text + sep + "storage.size=" + SPOTIFY_STORAGE_SIZE_VALUE + "\n"
+            tmp = path + ".win-sweep.tmp"
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
+                fh.write(new_text)
+            os.replace(tmp, path)
+            sp["backup_path"] = backup
+            sp["changed"] = True
+            sp["current"] = SPOTIFY_STORAGE_SIZE_VALUE
+            sp["ok"] = True
+            sp["action"] = "applied"
+        except OSError as exc:
+            sp["action"] = "error"
+            result["errors"].append(f"spotify prefs: {exc}")
+    result["applied"] = True
+    result["dry_run"] = False
+    result["note"] = "APPLIED - Spotify prefs updated after .bak backup (Brave and VS Temp stay report-only)."
+    return result
+
+
+def render_scheduled_task_script() -> str:
+    """Opt-in scheduled task script TEXT only - win-sweep never registers it."""
+    return "\n".join([
+        "# win-sweep v0.4 opt-in scheduled task script - NOT registered automatically.",
+        "# Review it, then register it yourself with the schtasks line below (never by win-sweep):",
+        '#   schtasks /Create /TN "WinSweep-Hygiene" /SC WEEKLY /D SUN /ST 12:00 /TR "wscript.exe //B //NoLogo \\"<repo>\\scripts\\hidden-run.vbs\\" TempClean -Apply -Quiet" /F',
+        '# Remove with: schtasks /Delete /TN "WinSweep-Hygiene" /F',
+        '$ErrorActionPreference = "Continue"',
+        '$exe = Join-Path $env:SystemRoot "System32\\WindowsPowerShell\\v1.0\\powershell.exe"',
+        '$here = Split-Path -Parent $MyInvocation.MyCommand.Path',
+        '$script = Join-Path $here "win-sweep.ps1"',
+        '& $exe -NoProfile -ExecutionPolicy Bypass -File $script -Mode TempClean -Apply -Quiet',
+        '$code = $LASTEXITCODE',
+        '& $exe -NoProfile -ExecutionPolicy Bypass -File $script -Mode Hygiene -Quiet',
+        'if ($LASTEXITCODE -ne 0 -and $code -eq 0) { $code = $LASTEXITCODE }',
+        'exit $code',
+    ])
+
+
+def render_hygiene_report(result: dict) -> str:
+    label = "APPLY" if result.get("applied") else "DRY-RUN"
+    lines = [f"=== win-sweep Hygiene ({label}) ==="]
+    sp = result["spotify"]
+    if sp["exists"]:
+        state = "OK (512)" if sp["ok"] else f"CURRENT {sp['current'] or '(missing)'} -> target 512"
+        lines.append(f"Spotify prefs: {sp['path']} · {state} · action {sp['action']}")
+        if sp.get("changed"):
+            lines.append(f"  backup: {sp['backup_path']}")
+        lines.append(f"  note: {sp['note']}")
+    else:
+        lines.append(f"Spotify prefs: not found ({sp['path'] or '-'}) - nothing to check")
+    br = result["brave"]
+    if br["exists"]:
+        st = "SIZE_LIMIT WARNING" if br["warn"] else "OK"
+        lines.append(f"Brave Cache: {br['total_gb']:.3f} GB / {br['limit_gb']:g} GB limit [{st}] · "
+                     f"running Brave: {'yes' if br['running'] else 'no'}")
+        for d in br["dirs"]:
+            suffix = "" if d["exists"] else " (absent)"
+            lines.append(f"  - {d['name']}: {human_bytes(d['bytes'])} · files {d['files']}{suffix}")
+        if br.get("guidance"):
+            lines.append("  guidance: " + br["guidance"])
+        lines.append("  untouched: " + ", ".join(br["untouched"]))
+    else:
+        lines.append(f"Brave Cache: not found ({br['path'] or '-'})")
+    vs = result["vs_temp"]
+    st = "REPEATED_EXTRACTION SIZE_LIMIT WARNING" if vs["warn"] else "OK"
+    lines.append(f"VS Temp: {vs['folder_count']} installer folders · {vs['gib']:.3f} GiB / "
+                 f"{vs['limit_gib']:g} GiB threshold [{st}]")
+    if vs["warn"]:
+        lines.append("  cause: " + vs["cause"])
+        lines.append("  recommendation: " + vs["recommendation"])
+    lines.append("Scheduled task script: NOT registered - pass -EmitScheduledTaskScript to print the opt-in script "
+                 "(registration is always manual).")
+    if result.get("scheduled_task_script"):
+        lines.append("--- opt-in scheduled task script (review, then register yourself) ---")
+        lines.append(result["scheduled_task_script"])
+    for err in result.get("errors", []):
+        lines.append("  ! " + err)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 8d. AgentSessions v0.3 (.claude / .codex session cleanup; dry-run default)
 # ---------------------------------------------------------------------------
 
 def _iso_from_ts(ts: float) -> str:
@@ -3553,6 +3767,20 @@ def _cmd_temp_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hygiene(args: argparse.Namespace) -> int:
+    plan = analyze_hygiene(spotify_prefs=args.spotify_prefs, brave_user_data=args.brave_user_data,
+                           temp_root=args.temp_root, brave_max_gb=args.brave_max_gb,
+                           vs_hygiene_gib=args.vs_hygiene_gib, brave_running=bool(args.brave_running))
+    if args.emit_scheduled_task_script:
+        plan["scheduled_task_script"] = render_scheduled_task_script()
+    result = execute_hygiene(plan, apply=bool(args.apply))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_hygiene_report(result))
+    return 0
+
+
 def _cmd_agent_sessions(args: argparse.Namespace) -> int:
     providers = [p.strip().lower() for p in str(args.providers or "claude,codex").split(",") if p.strip()]
     try:
@@ -3679,6 +3907,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="path mentioned by a running process (marks ACTIVE_PROCESS)")
     tc.add_argument("--json", action="store_true")
     tc.set_defaults(func=_cmd_temp_clean)
+
+    hy = sub.add_parser("hygiene", help="v0.4 recurrence prevention (Spotify prefs / Brave Cache / VS Temp)")
+    hy.add_argument("--spotify-prefs", default=None)
+    hy.add_argument("--brave-user-data", default=None)
+    hy.add_argument("--temp-root", default=None)
+    hy.add_argument("--brave-max-gb", type=float, default=DEFAULT_BRAVE_MAX_GB)
+    hy.add_argument("--vs-hygiene-gib", type=float, default=DEFAULT_VS_HYGIENE_GIB)
+    hy.add_argument("--brave-running", action="store_true")
+    hy.add_argument("--emit-scheduled-task-script", action="store_true")
+    hy.add_argument("--apply", action="store_true")
+    hy.add_argument("--json", action="store_true")
+    hy.set_defaults(func=_cmd_hygiene)
 
     ag = sub.add_parser("agent-sessions",
                         help="v0.3 Claude/Codex session cleanup (dry-run default; --apply to delete)")
