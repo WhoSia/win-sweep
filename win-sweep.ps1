@@ -2353,6 +2353,7 @@ function Invoke-AgentCodexScan {
 
 function New-AgentArchive {
     param($Candidates, [string]$ArchivePath)
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $res = [pscustomobject]@{ path = $ArchivePath; created = $false; verified = $false; bytes = [long]0; sha256 = ''; member_count = 0; error = '' }
     $parent = [System.IO.Path]::GetDirectoryName($ArchivePath)
@@ -2535,12 +2536,15 @@ function Invoke-AgentSessionsMode {
         mode = 'AgentSessions'; scanned_at = (Convert-TicksToIsoUtc -Ticks ([long]$nowUtc.Ticks)); providers = $providersNorm
         keep_days = [int]$KeepDays; project_filter = $ProjectFilter; read_only = $true; dry_run = $isDry; applied = $false
         claude = $claudeInfo; codex = $codexInfo; candidates = $sortedCandidates; candidate_count = $sortedCandidates.Count
-        candidate_bytes = $candBytes; report_only_count = 0; report_only_bytes = [long]0; report_only_files = 0
+        candidate_bytes = $candBytes; claude_candidate_count = 0; codex_candidate_count = 0
+        report_only_count = 0; report_only_bytes = [long]0; report_only_files = 0
         protected_count = $protectedAll.Count; all_protected = $protectedAll.ToArray(); deleted_count = 0; deleted_bytes = [long]0
         errors = @(); archive = $null
         note = 'DRY-RUN only - pass -Apply to delete. Protected, recent and report-only items are never touched.'
     }
+    if ($null -ne $claudeInfo) { $result.claude_candidate_count = @($claudeInfo.candidates).Count }
     if ($null -ne $codexInfo) {
+        $result.codex_candidate_count = @($codexInfo.candidates).Count
         $result.report_only_count = @($codexInfo.report_only).Count
         $result.report_only_bytes = [long]$codexInfo.report_only_totals.bytes
         $result.report_only_files = [int]$codexInfo.report_only_totals.files

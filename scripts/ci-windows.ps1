@@ -417,6 +417,8 @@ Invoke-Stage -Name 'AgentSessions dry-run (-Json counts, guards)' -Body {
     $t = Invoke-WinSweep -Arguments @('-Mode', 'AgentSessions', '-ClaudeRoot', $claudeHome, '-CodexRoot', $codexHome, '-SnapshotDir', $snapDir, '-AuditDir', $auditDir, '-Json')
     $obj = $t | ConvertFrom-Json
     if ([int]$obj.candidate_count -ne 9) { throw ("expected 9 candidates, got " + $obj.candidate_count) }
+    if ([int]$obj.claude_candidate_count -ne 3) { throw ("expected 3 claude candidates, got " + $obj.claude_candidate_count) }
+    if ([int]$obj.codex_candidate_count -ne 6) { throw ("expected 6 codex candidates, got " + $obj.codex_candidate_count) }
     if ($obj.dry_run -ne $true -or $obj.applied -eq $true) { throw 'expected dry-run JSON flags' }
     $paths = @($obj.candidates | ForEach-Object { [string]$_.path })
     foreach ($p in $paths) {
