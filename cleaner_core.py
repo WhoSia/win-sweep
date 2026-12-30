@@ -31,6 +31,7 @@ CLI examples
   python3 cleaner_core.py highlights --temp-root <dir> --json                  # v0.3 Brave SW + VS Temp
   python3 cleaner_core.py temp-clean --temp-root <dir> [--json]                # v0.4 TempClean plan (dry-run)
   python3 cleaner_core.py hygiene [--apply] [--emit-scheduled-task-script]     # v0.4 Spotify/Brave/VS Temp
+  python3 cleaner_core.py repo-audit --documents-root <dir> --json             # v0.4 report-only duplicates
 """
 from __future__ import annotations
 
@@ -2654,7 +2655,122 @@ def render_hygiene_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 8d. AgentSessions v0.3 (.claude / .codex session cleanup; dry-run default)
+# 8d. v0.4 RepoAudit (Documents duplicate candidates / protected repos - REPORT ONLY)
+# ---------------------------------------------------------------------------
+
+DEFAULT_PROTECTED_REPOS = ("K-PoF RnE",)
+_REPO_SUFFIX_RE = re.compile(r"[-_ ](main|master|lab|dev|backup|copy|old|new|work|test|beta|alpha|v\d+)$",
+                             re.IGNORECASE)
+
+
+def repo_base_name(name: str) -> str:
+    """'MCP-Hub-main' / 'MCP-Hub' -> 'mcp-hub'; 'OCR-Forge-Lab' -> 'ocr-forge' (parity: PS Get-RepoBaseName)."""
+    n = (name or "").strip().lower()
+    while True:
+        m = _REPO_SUFFIX_RE.search(n)
+        if not m or m.start() == 0:
+            break
+        n = n[:m.start()]
+    return n
+
+
+def normalize_remote(url: str) -> str:
+    u = (url or "").strip().lower().rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    return u
+
+
+def _default_origin_reader(repo: str) -> str:
+    code, out, _err = _run_git(repo, ["remote", "get-url", "origin"])
+    if code != 0:
+        return ""
+    return out.strip()
+
+
+def analyze_repo_audit(documents_root: str, *, protected_repos: Iterable[str] = DEFAULT_PROTECTED_REPOS,
+                       origin_reader: Optional[Callable[[str], str]] = None) -> dict:
+    """REPORT-ONLY scan of Documents: similar folder names (X vs X-main / X-Lab) and
+    repositories sharing the same git 'origin' remote. Never deletes, moves or writes."""
+    reader = origin_reader or _default_origin_reader
+    root = os.path.abspath(documents_root) if documents_root else ""
+    prot_list = [str(p).strip() for p in protected_repos if str(p).strip()]
+    prot_set = {p.lower() for p in prot_list}
+    entries: list[dict] = []
+    if root and os.path.isdir(root):
+        try:
+            with os.scandir(root) as it:
+                dirs = [e for e in it if e.is_dir(follow_symlinks=False) and not _is_reparse_or_link(e)]
+            dirs.sort(key=lambda e: e.name.lower())
+        except OSError:
+            dirs = []
+        for e in dirs:
+            is_git = False
+            origin = ""
+            try:
+                is_git = os.path.exists(os.path.join(e.path, ".git"))
+                if is_git:
+                    origin = reader(e.path) or ""
+            except OSError:
+                origin = ""
+            entries.append({"name": e.name, "path": e.path, "is_git": bool(is_git),
+                            "origin": origin, "protected": e.name.strip().lower() in prot_set})
+    name_groups: dict[str, list[dict]] = {}
+    remote_groups: dict[str, list[dict]] = {}
+    for en in entries:
+        name_groups.setdefault(repo_base_name(en["name"]), []).append(en)
+        nr = normalize_remote(en["origin"])
+        if nr:
+            remote_groups.setdefault(nr, []).append(en)
+    groups: list[dict] = []
+    for key in sorted(name_groups):
+        mem = name_groups[key]
+        if len(mem) >= 2:
+            groups.append({"kind": "SIMILAR_NAME", "key": key, "members": [m["name"] for m in mem],
+                           "protected_members": [m["name"] for m in mem if m["protected"]],
+                           "recommendation": "REPORT-ONLY: review manually; protected main projects are never touched."})
+    for key in sorted(remote_groups):
+        mem = remote_groups[key]
+        if len(mem) >= 2:
+            groups.append({"kind": "SAME_REMOTE", "key": key, "members": [m["name"] for m in mem],
+                           "protected_members": [m["name"] for m in mem if m["protected"]],
+                           "recommendation": "REPORT-ONLY: same git origin; keep one working copy and archive the other yourself."})
+    dup: set[str] = set()
+    for g in groups:
+        dup.update(g["members"])
+    return {"mode": "RepoAudit", "read_only": True, "documents_root": root,
+            "scanned_at": _iso_from_ts(time.time()), "protected_repos": prot_list,
+            "entries": entries, "groups": groups, "group_count": len(groups),
+            "duplicate_candidate_count": len(dup),
+            "note": "REPORT-ONLY - RepoAudit never deletes, moves or modifies anything."}
+
+
+def render_repo_audit_report(result: dict) -> str:
+    lines = [f"=== win-sweep RepoAudit === root {result['documents_root'] or '-'} · folders "
+             f"{len(result['entries'])} · duplicate groups {result['group_count']} · protected "
+             f"{', '.join(result['protected_repos']) or '-'}"]
+    for en in result["entries"]:
+        flags = []
+        if en["is_git"]:
+            flags.append("git")
+        if en["protected"]:
+            flags.append("PROTECTED")
+        if en["origin"]:
+            flags.append("origin " + en["origin"])
+        extra = (" (" + " · ".join(flags) + ")") if flags else ""
+        lines.append(f"  - {en['name']}{extra}")
+    lines.append("Duplicate candidates (report only):")
+    if not result["groups"]:
+        lines.append("  (none)")
+    for g in result["groups"]:
+        prot = (" · protected: " + ", ".join(g["protected_members"])) if g["protected_members"] else ""
+        lines.append(f"  [{g['kind']}] {g['key']} → {', '.join(g['members'])}{prot}")
+    lines.append("REPORT-ONLY - nothing was deleted or moved.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 8e. AgentSessions v0.3 (.claude / .codex session cleanup; dry-run default)
 # ---------------------------------------------------------------------------
 
 def _iso_from_ts(ts: float) -> str:
@@ -3781,6 +3897,16 @@ def _cmd_hygiene(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_repo_audit(args: argparse.Namespace) -> int:
+    prots = args.protected_repo if args.protected_repo else list(DEFAULT_PROTECTED_REPOS)
+    result = analyze_repo_audit(args.documents_root, protected_repos=prots)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_repo_audit_report(result))
+    return 0
+
+
 def _cmd_agent_sessions(args: argparse.Namespace) -> int:
     providers = [p.strip().lower() for p in str(args.providers or "claude,codex").split(",") if p.strip()]
     try:
@@ -3919,6 +4045,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     hy.add_argument("--apply", action="store_true")
     hy.add_argument("--json", action="store_true")
     hy.set_defaults(func=_cmd_hygiene)
+
+    ra = sub.add_parser("repo-audit", help="v0.4 Documents duplicate/protected repo audit (report only)")
+    ra.add_argument("--documents-root", required=True)
+    ra.add_argument("--protected-repo", action="append", default=None,
+                    help="protected main project folder name (repeatable; default K-PoF RnE)")
+    ra.add_argument("--json", action="store_true")
+    ra.set_defaults(func=_cmd_repo_audit)
 
     ag = sub.add_parser("agent-sessions",
                         help="v0.3 Claude/Codex session cleanup (dry-run default; --apply to delete)")
