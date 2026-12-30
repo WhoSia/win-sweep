@@ -518,7 +518,9 @@ function Get-MemorySnapshot {
         $groupsMb[$kv.Key] = [math]::Round([double]$kv.Value / 1MB, 1)
     }
 
-    $topList = New-Object 'System.Collections.Generic.List[object]'
+    # PowerShell 5.1: @(New-Object List[object]) throws ArgumentException (PowerShell/PowerShell#27558);
+    # construct with ::new() and use ToArray() instead of @().
+    $topList = [System.Collections.Generic.List[object]]::new()
     foreach ($p in @($all | Sort-Object WorkingSet64 -Descending | Select-Object -First $TopN)) {
         $ws = 0.0; $priv = 0.0; $cpu = 0.0
         try { $ws = [double]$p.WorkingSet64 } catch { }
@@ -541,7 +543,7 @@ function Get-MemorySnapshot {
         used_percent = $usedPercent
         commit_mb = ($(if ($null -ne $commitBytes) { [math]::Round($commitBytes / 1MB, 1) } else { $null }))
         commit_limit_mb = ($(if ($null -ne $commitLimit) { [math]::Round($commitLimit / 1MB, 1) } else { $null }))
-        top_processes = @($topList)
+        top_processes = $topList.ToArray()
         groups_mb = $groupsMb
     }
 }
@@ -562,7 +564,7 @@ function Resolve-MemoryAlerts {
         }
     }
     $devSet = @('node', 'python', 'python3', 'cargo', 'rustc', 'codex', 'claude', 'code', 'cursor', 'windsurf')
-    $groups = New-Object 'System.Collections.Generic.List[object]'
+    $groups = [System.Collections.Generic.List[object]]::new()
     $groupsObj = $Snap.groups_mb
     if ($groupsObj -is [System.Collections.IDictionary]) {
         foreach ($k in @($groupsObj.Keys)) {
@@ -603,7 +605,7 @@ function Resolve-MemoryAlerts {
 }
 
 function Get-DiskSummary {
-    $out = New-Object 'System.Collections.Generic.List[object]'
+    $out = [System.Collections.Generic.List[object]]::new()
     try {
         $disks = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)
         foreach ($d in $disks) {
@@ -621,7 +623,7 @@ function Get-DiskSummary {
     } catch {
         # Continue without disk information.
     }
-    return @($out)
+    return $out.ToArray()
 }
 
 function Write-MemoryReport {
@@ -1032,7 +1034,7 @@ function Invoke-StorageScan {
         Manifests = $dirManifests; ManifestAny = $dirManifestAny
     }
 
-    $findings = New-Object 'System.Collections.Generic.List[object]'
+    $findings = [System.Collections.Generic.List[object]]::new()
     $rootsArr = @($rootsFull)
     foreach ($p in $accepted) {
         $f = Resolve-Candidate -Path $p -Hint $hints[$p] -ScanRoots $rootsArr -NowTicks $nowTicks `
@@ -1112,8 +1114,8 @@ function Compare-SweepSnapshots {
     $currFiles = $Scan.Files
     $minDelta = 1L
 
-    $growth = New-Object 'System.Collections.Generic.List[object]'
-    $shrunk = New-Object 'System.Collections.Generic.List[object]'
+    $growth = [System.Collections.Generic.List[object]]::new()
+    $shrunk = [System.Collections.Generic.List[object]]::new()
     foreach ($p in @($currDirect.Keys)) {
         $exists = $PrevDirs.ContainsKey($p)
         $prevDirect = 0L
@@ -1137,7 +1139,7 @@ function Compare-SweepSnapshots {
         }
     }
 
-    $newDirs = New-Object 'System.Collections.Generic.List[object]'
+    $newDirs = [System.Collections.Generic.List[object]]::new()
     foreach ($p in @($currDirect.Keys)) {
         if ($PrevDirs.ContainsKey($p)) { continue }
         $parent = [System.IO.Path]::GetDirectoryName($p)
@@ -1145,7 +1147,7 @@ function Compare-SweepSnapshots {
             $newDirs.Add([pscustomobject]@{ path = $p; bytes = [long]$currTotal[$p]; files = [int]$currFiles[$p] })
         }
     }
-    $removedDirs = New-Object 'System.Collections.Generic.List[object]'
+    $removedDirs = [System.Collections.Generic.List[object]]::new()
     foreach ($p in @($PrevDirs.Keys)) {
         if ($currDirect.ContainsKey($p)) { continue }
         $pv = @($PrevDirs[$p])
@@ -1402,7 +1404,7 @@ function Get-NewestTicks {
 function Invoke-Clean {
     param($Scan, $Cmdlet)
     $allFindings = @($Scan.Findings)
-    $eligible = New-Object 'System.Collections.Generic.List[object]'
+    $eligible = [System.Collections.Generic.List[object]]::new()
     foreach ($f in $allFindings) {
         if ($f.action -ne 'recycle') { continue }
         if ($Id.Count -gt 0 -and ($Id -notcontains $f.id)) { continue }
@@ -1421,8 +1423,8 @@ function Invoke-Clean {
     $nowTicks = [DateTime]::UtcNow.Ticks
     $minAgeTicks = [long]([double]$MinAgeHours * 36000000000.0)
     $runDir = $null
-    $manifest = New-Object 'System.Collections.Generic.List[object]'
-    $results = New-Object 'System.Collections.Generic.List[object]'
+    $manifest = [System.Collections.Generic.List[object]]::new()
+    $results = [System.Collections.Generic.List[object]]::new()
     $planned = 0L
     $reclaimed = 0L
 
@@ -1436,7 +1438,7 @@ function Invoke-Clean {
             Write-AuditEntry -Action 'clean' -Path $f.path -Category $f.category -Bytes ([long]$f.size_bytes) -Status 'planned' -Reason $f.reason
         }
         if ($Json) {
-            Write-Output ([pscustomobject]@{ dry_run = $true; items = @($results); planned_bytes = $planned; reclaimed_bytes = 0L } | ConvertTo-Json -Depth 5)
+            Write-Output ([pscustomobject]@{ dry_run = $true; items = $results.ToArray(); planned_bytes = $planned; reclaimed_bytes = 0L } | ConvertTo-Json -Depth 5)
         } else {
             Write-Output ''
             Write-Output ('DRY-RUN - nothing was moved. Planned size: ' + (Format-ByteSize $planned))
@@ -1506,11 +1508,11 @@ function Invoke-Clean {
 
     if ($null -ne $runDir) {
         $manifestPath = [System.IO.Path]::Combine($runDir, 'manifest.json')
-        [System.IO.File]::WriteAllText($manifestPath, ([pscustomobject]@{ created_at = (Get-Date).ToString('o'); items = @($manifest) } | ConvertTo-Json -Depth 5), $script:Utf8NoBom)
+        [System.IO.File]::WriteAllText($manifestPath, ([pscustomobject]@{ created_at = (Get-Date).ToString('o'); items = $manifest.ToArray() } | ConvertTo-Json -Depth 5), $script:Utf8NoBom)
     }
 
     if ($Json) {
-        Write-Output ([pscustomobject]@{ dry_run = $false; items = @($results); planned_bytes = $planned; reclaimed_bytes = $reclaimed; quarantine_run_dir = $runDir } | ConvertTo-Json -Depth 6)
+        Write-Output ([pscustomobject]@{ dry_run = $false; items = $results.ToArray(); planned_bytes = $planned; reclaimed_bytes = $reclaimed; quarantine_run_dir = $runDir } | ConvertTo-Json -Depth 6)
     } else {
         foreach ($r in $results) {
             $suffix = ''
@@ -1532,7 +1534,7 @@ function Invoke-GenCommands {
     $sb = New-Object System.Text.StringBuilder
     $scriptPathLit = (ConvertTo-PsLiteral $PSCommandPath)
     $all = @($Scan.Findings)
-    $cmds = New-Object 'System.Collections.Generic.List[object]'
+    $cmds = [System.Collections.Generic.List[object]]::new()
     foreach ($f in $all) {
         if ($f.category -eq 'NEVER_TOUCH') { continue }
         if ($Id.Count -gt 0 -and ($Id -notcontains $f.id)) { continue }
