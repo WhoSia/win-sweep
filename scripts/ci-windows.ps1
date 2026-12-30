@@ -586,6 +586,126 @@ Invoke-Stage -Name 'Scan highlights (Brave Service Worker Cache + VS Temp)' -Bod
 }
 
 # -----------------------------------------------------------------------------
+# 2c. v0.4 TempClean (dry-run default, Recycle Bin apply, extra Temp guards)
+# -----------------------------------------------------------------------------
+Invoke-Stage -Name 'Build TempClean fixture' -Body {
+    $tc = Join-Path $stateDir 'tempclean-fixture'
+    if (Test-Path -LiteralPath $tc) { Remove-Item -LiteralPath $tc -Recurse -Force }
+    $ascii = [System.Text.Encoding]::ASCII
+    $dirs = @('vs_extract_1', 'pytest-of-runner\pytest-0', 'vscode-stable-user-x64', 'pip-build-abc',
+              'npm-cache-xyz', 'old_misc', 'claude-temp-dir', 'pickle-cache', 'ssh-abc123',
+              'DiagOutputDir', 'hold_dir', 'secret_dir')
+    foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path (Join-Path $tc $d) | Out-Null }
+    [System.IO.File]::WriteAllText((Join-Path $tc 'vs_extract_1\setup.exe'), 'x', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'vs_extract_1\payload.msi'), ('p' * 200), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'pytest-of-runner\pytest-0\test.bin'), ('t' * 50), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'vscode-stable-user-x64\data.bin'), ('v' * 60), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'pip-build-abc\wheel.whl'), ('w' * 70), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'npm-cache-xyz\pkg.tgz'), ('n' * 80), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'old_misc\x.bin'), ('m' * 30), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'claude-temp-dir\x.bin'), 'c', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'pickle-cache\x.bin'), 'k', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'ssh-abc123\agent.sock'), 's', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'DiagOutputDir\RdClientAutoTrace'), '', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'hold_dir\.win_sweep_hold'), '', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'secret_dir\.env'), 'SECRET=1', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'leftover.tmp'), ('a' * 10), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'addon.node'), ('b' * 20), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'active.sock'), 'o', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'auth-token.tmp'), 'q', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $tc 'fresh.tmp'), 'f', $ascii)
+    Get-ChildItem -LiteralPath $tc -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-5)
+        $_.CreationTime = (Get-Date).AddDays(-5)
+    }
+    (Get-Item -LiteralPath $tc).LastWriteTime = (Get-Date).AddDays(-5)
+    (Get-Item -LiteralPath (Join-Path $tc 'fresh.tmp')).LastWriteTime = (Get-Date)
+    Write-Host "tempclean fixture: $tc"
+}
+
+Invoke-Stage -Name 'TempClean dry-run (-Json counts, guards)' -Body {
+    $tc = Join-Path $stateDir 'tempclean-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-AuditDir', $auditDir, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.candidate_count -ne 8) { throw ("expected 8 TempClean candidates, got " + $obj.candidate_count) }
+    if ($obj.dry_run -ne $true -or $obj.applied -eq $true) { throw 'TempClean dry-run flags wrong' }
+    if ([double]$obj.min_age_hours -ne 24) { throw ("expected min_age_hours 24, got " + $obj.min_age_hours) }
+    $byName = @{}
+    foreach ($it in @($obj.items)) { $byName[[string]$it.name] = $it }
+    if ($byName['claude-temp-dir'].class -ne 'PROTECTED_AGENT') { throw 'claude-temp-dir not PROTECTED_AGENT' }
+    if ($byName['pickle-cache'].class -ne 'PROTECTED_AGENT') { throw 'pickle-cache not PROTECTED_AGENT' }
+    if ($byName['ssh-abc123'].class -ne 'PROTECTED_SSH') { throw 'ssh-abc123 not PROTECTED_SSH' }
+    if ($byName['active.sock'].class -ne 'PROTECTED_SOCKET') { throw 'active.sock not PROTECTED_SOCKET' }
+    if ($byName['auth-token.tmp'].class -ne 'PROTECTED_AUTH') { throw 'auth-token.tmp not PROTECTED_AUTH' }
+    if ($byName['DiagOutputDir'].class -ne 'PROTECTED_DIAG_BYPASS') { throw 'DiagOutputDir not PROTECTED_DIAG_BYPASS' }
+    if ($byName['fresh.tmp'].class -ne 'RECENT') { throw 'fresh.tmp not RECENT' }
+    if ($byName['vs_extract_1'].target -ne 'VS_INSTALLER') { throw 'vs_extract_1 target wrong' }
+    if ($byName['leftover.tmp'].target -ne 'TMP_NODE') { throw 'leftover.tmp target wrong' }
+    $first = @($obj.candidates)[0]
+    if ([string]$first.target -ne 'VS_INSTALLER') { throw ('first candidate target should be VS_INSTALLER, got ' + $first.target) }
+    foreach ($p in @($obj.candidates | ForEach-Object { [string]$_.path })) {
+        if ($p -match 'claude-temp-dir|pickle-cache|DiagOutputDir|hold_dir|secret_dir|fresh\.tmp|active\.sock|auth-token') {
+            throw ("protected item leaked into candidates: " + $p)
+        }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $tc 'vs_extract_1'))) { throw 'dry-run deleted vs_extract_1' }
+    Write-Host ("tempclean candidates={0} bytes={1} protected={2}" -f $obj.candidate_count, $obj.candidate_bytes, $obj.protected_count)
+}
+
+Invoke-Stage -Name 'TempClean -TempMinAgeHours floor (1h)' -Body {
+    $tc = Join-Path $stateDir 'tempclean-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-TempMinAgeHours', '0', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([double]$obj.min_age_hours -ne 1) { throw ("expected min_age_hours 1, got " + $obj.min_age_hours) }
+    if ($obj.min_age_clamped -ne $true) { throw 'min_age_clamped should be true' }
+}
+
+Invoke-Stage -Name 'TempClean dry-run (text)' -Body {
+    $tc = Join-Path $stateDir 'tempclean-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-AuditDir', $auditDir)
+    Assert-Contains $t 'win-sweep TempClean (DRY-RUN)'
+    Assert-Contains $t 'DRY-RUN - nothing was moved'
+    Assert-Contains $t 'VS_INSTALLER'
+    Assert-Contains $t 'PROTECTED_AGENT'
+    Assert-Contains $t 'target TMP_NODE'
+    if (-not (Test-Path -LiteralPath (Join-Path $tc 'old_misc'))) { throw 'TempClean dry-run deleted old_misc' }
+}
+
+Invoke-Stage -Name 'TempClean -Permanent requires -Apply -Force' -Body {
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $r = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $RepoDir 'win-sweep.ps1'), '-Mode', 'TempClean', '-TempRoot', (Join-Path $stateDir 'tempclean-fixture'), '-Permanent')
+    if ($r.ExitCode -eq 0) { throw 'TempClean -Permanent without -Apply -Force should fail' }
+    if ($r.Text -notmatch 'Permanent delete requires both -Apply and -Force') { throw 'permanent guard message missing' }
+}
+
+Invoke-Stage -Name 'TempClean -Apply (Recycle Bin, protected kept)' -Body {
+    $tc = Join-Path $stateDir 'tempclean-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-AuditDir', $auditDir, '-Apply', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ($obj.applied -ne $true) { throw 'TempClean apply JSON not applied' }
+    if ([int]$obj.deleted_count -ne 8) { throw ("expected deleted 8, got " + $obj.deleted_count) }
+    if ([int]$obj.locked_count -ne 0 -or [int]$obj.failed_count -ne 0) { throw ("locked/failed not zero: " + $obj.locked_count + '/' + $obj.failed_count) }
+    foreach ($n in @('vs_extract_1', 'pytest-of-runner', 'vscode-stable-user-x64', 'pip-build-abc', 'npm-cache-xyz', 'leftover.tmp', 'addon.node', 'old_misc')) {
+        if (Test-Path -LiteralPath (Join-Path $tc $n)) { throw ("candidate still exists after apply: " + $n) }
+    }
+    foreach ($n in @('claude-temp-dir', 'pickle-cache', 'ssh-abc123', 'active.sock', 'auth-token.tmp', 'DiagOutputDir', 'hold_dir', 'secret_dir', 'fresh.tmp')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $tc $n))) { throw ("protected item disappeared: " + $n) }
+    }
+    $audit = Join-Path $auditDir ('audit-' + (Get-Date -Format 'yyyy-MM-dd') + '.jsonl')
+    if (-not (Test-Path -LiteralPath $audit)) { throw 'audit jsonl missing after TempClean' }
+    $auditText = Get-Content -LiteralPath $audit -Raw
+    if ($auditText -notmatch '"action":"tempclean"') { throw 'tempclean audit entry missing' }
+}
+
+Invoke-Stage -Name 'TempClean -Apply second pass (nothing left)' -Body {
+    $tc = Join-Path $stateDir 'tempclean-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-AuditDir', $auditDir, '-Apply', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.candidate_count -ne 0) { throw ("expected 0 candidates after apply, got " + $obj.candidate_count) }
+    if ([int]$obj.deleted_count -ne 0) { throw 'second apply deleted something' }
+}
+
+# -----------------------------------------------------------------------------
 # 3. Python reference core
 # -----------------------------------------------------------------------------
 Invoke-Stage -Name 'Python unit tests (test_cleaner_core.py)' -Body {
