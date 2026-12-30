@@ -2377,5 +2377,86 @@ class HygieneTests(TempCase):
         self.assertIn("schtasks /Create", data["scheduled_task_script"])
 
 
+class RepoAuditTests(TempCase):
+    """v0.4 -Mode RepoAudit: Documents similar-name / same-remote report (report only)."""
+
+    def _mk(self, docs: str, name: str, origin: str = "", git_init: bool = True) -> str:
+        p = os.path.join(docs, name)
+        os.makedirs(p, exist_ok=True)
+        if git_init:
+            git(["init", "-q", p])
+            if origin:
+                git(["-C", p, "remote", "add", "origin", origin])
+        return p
+
+    def _docs(self) -> str:
+        docs = os.path.join(self.tmp, "Documents")
+        os.makedirs(docs, exist_ok=True)
+        return docs
+
+    def test_repo_base_name_rules(self):
+        self.assertEqual(cc.repo_base_name("MCP-Hub-main"), "mcp-hub")
+        self.assertEqual(cc.repo_base_name("OCR-Forge-Lab"), "ocr-forge")
+        self.assertEqual(cc.repo_base_name("K-PoF RnE"), "k-pof rne")
+        self.assertEqual(cc.repo_base_name("main"), "main")
+        self.assertEqual(cc.repo_base_name("proj-dev-old"), "proj")
+        self.assertEqual(cc.normalize_remote("https://GitHub.com/x/mcp-hub.git/"), "https://github.com/x/mcp-hub")
+
+    def test_similar_names_and_same_remote(self):
+        docs = self._docs()
+        self._mk(docs, "K-PoF RnE", "https://github.com/x/kpof.git")
+        self._mk(docs, "MCP-Hub", "https://github.com/x/mcp-hub.git")
+        self._mk(docs, "MCP-Hub-main", "https://github.com/x/mcp-hub.git")
+        self._mk(docs, "OCR-Forge", git_init=False)
+        self._mk(docs, "OCR-Forge-Lab", git_init=False)
+        self._mk(docs, "Notes", git_init=False)
+        r = cc.analyze_repo_audit(docs)
+        by = {e["name"]: e for e in r["entries"]}
+        self.assertTrue(by["K-PoF RnE"]["protected"])
+        self.assertTrue(by["K-PoF RnE"]["is_git"])
+        self.assertEqual(by["K-PoF RnE"]["origin"], "https://github.com/x/kpof.git")
+        self.assertFalse(by["Notes"]["protected"])
+        self.assertFalse(by["Notes"]["is_git"])
+        kinds = {(g["kind"], g["key"]) for g in r["groups"]}
+        self.assertIn(("SIMILAR_NAME", "mcp-hub"), kinds)
+        self.assertIn(("SIMILAR_NAME", "ocr-forge"), kinds)
+        self.assertIn(("SAME_REMOTE", "https://github.com/x/mcp-hub"), kinds)
+        self.assertEqual(r["duplicate_candidate_count"], 4)
+        self.assertTrue(r["read_only"])
+        for n in ("MCP-Hub", "MCP-Hub-main", "OCR-Forge", "OCR-Forge-Lab"):
+            self.assertTrue(os.path.isdir(os.path.join(docs, n)))
+        text = cc.render_repo_audit_report(r)
+        self.assertIn("win-sweep RepoAudit", text)
+        self.assertIn("REPORT-ONLY - nothing was deleted or moved.", text)
+        self.assertIn("PROTECTED", text)
+
+    def test_protected_repo_listed_in_group_but_never_acted_on(self):
+        docs = self._docs()
+        self._mk(docs, "K-PoF RnE", git_init=False)
+        self._mk(docs, "K-PoF RnE-Dev", git_init=False)
+        r = cc.analyze_repo_audit(docs, protected_repos=["K-PoF RnE"])
+        groups = [g for g in r["groups"] if g["kind"] == "SIMILAR_NAME"]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["protected_members"], ["K-PoF RnE"])
+        self.assertTrue(os.path.isdir(os.path.join(docs, "K-PoF RnE")))
+
+    def test_cli_repo_audit_json_and_text(self):
+        docs = self._docs()
+        self._mk(docs, "MCP-Hub", "https://github.com/x/mcp-hub.git")
+        self._mk(docs, "MCP-Hub-main", "https://github.com/x/mcp-hub.git")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["repo-audit", "--documents-root", docs, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["group_count"], 2)
+        self.assertEqual(data["protected_repos"], ["K-PoF RnE"])
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cc.main(["repo-audit", "--documents-root", docs, "--protected-repo", "K-PoF RnE"])
+        self.assertEqual(rc2, 0)
+        self.assertIn("win-sweep RepoAudit", buf2.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
