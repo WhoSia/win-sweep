@@ -140,6 +140,11 @@ New v0.2 parameters: `-MonitorDir` (default `%LOCALAPPDATA%\WinSweep\monitor`), 
 `-TempLimitGiB 2.0`, `-GrowthLimitGiB 0.5`, `-RetentionDays 30`, `-MemoryRetentionDays 14`, `-LowDiskFreeGiB 100`,
 `-HighMemoryPercent 80`, `-MinTempAgeHours 24`, `-Quiet`, `-InstallTask`, `-UninstallTask`.
 
+Memory alert thresholds (`win-sweep.ps1` `Resolve-MemoryAlerts` ≡ `cleaner_core.py analyze_memory_snapshot`):
+`CRITICAL` only when RAM used ≥ 85% (`-CritUsedPercent`) or free < 4 GiB (`-CritFreeGiB`); `WARN` when used ≥ 70%
+(`-WarnUsedPercent`) or free < 8 GiB (`-WarnFreeGiB`) or any alert is present; `OK` otherwise. `Memory Compression`
+is informational `Kernel Compression`, never `RUNAWAY_PROCESS`. Commit usage % is shown when readable.
+
 ## Drop-in 12-line contract for `AGENTS.md` / `CLAUDE.md`
 
 Paste the same block into both (project root, or `~/.codex/AGENTS.md` / `~/.claude/CLAUDE.md` globally). Placement notes and rationale: [AGENT_CLEANUP_SNIPPET.md](AGENT_CLEANUP_SNIPPET.md).

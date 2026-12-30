@@ -144,9 +144,16 @@ The standard temp roots (`AppData\Local\Temp`, `Windows\Temp`) **themselves** ar
 
 - `LOW_MEMORY`: free RAM ratio `< WarnFreePercent` (default 10%).
 - `RUNAWAY_PROCESS`: a single process working set `≥ RunawayMB` (default 2048 MB) → warning with PID.
+  **Exception: `Memory Compression`** (the Windows kernel page-compression worker — large shared working set, private ~6 MB, CPU 0 s) is never a runaway. Both implementations report it under the informational **`Kernel Compression`** category (`kernel_compression[]`, `category: "Kernel Compression"`, printed as `i [Kernel Compression] ...`) and raise no alert.
 - `AI_DEV_GROUP_HIGH`: total of a `node`, `python`, `python3`, `cargo`, `rustc`, `codex`, `claude`, `code`, `cursor`, `windsurf` group `≥ RunawayMB`.
 - `WSL_MEMORY`: `vmmemWSL`/`vmmem` `≥ WslWarnMB` (default 1024 MB) → **suggestion only**: save and close WSL work, then the user runs `wsl --shutdown` (the tool never runs it). WSL2 often holds memory after the work is finished, a common "why is my RAM still full?" culprit.
-- Status: `OK` → `WARN` → `CRITICAL` (free below half the threshold, or a `RUNAWAY` exists).
+- **Status thresholds (recalibrated 2026-12-30)** — `status` follows RAM pressure, not the presence of an alert:
+  - `CRITICAL` only when RAM used `≥ CritUsedPercent` (default 85%) **or** free `< CritFreeGiB` (default 4 GiB)
+  - `WARN` when used `≥ WarnUsedPercent` (default 70%) **or** free `< WarnFreeGiB` (default 8 GiB), or when any alert above is present
+  - `OK` otherwise, with no alerts
+  - Example: `RAM 65.1% used · free 11.3 GB` → `OK` (before the recalibration a `Memory Compression` runaway turned this into `CRITICAL`). `pressure` holds the threshold verdict alone; `status` is `pressure` lifted to `WARN` by alerts (never to `CRITICAL`).
+  - The commit ratio (`commit_mb / commit_limit_mb`) is printed next to `Commit:` (and in the `Status` memory line) when the counter is readable; it is informational.
+  - Analysis output adds `pressure`, `kernel_compression[]` and `thresholds{}` alongside the existing fields.
 
 ### 4.3 Usage
 
