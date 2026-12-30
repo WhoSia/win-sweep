@@ -173,6 +173,7 @@ param(
     [int]$MemoryRetentionDays = 14,
     [double]$LowDiskFreeGiB = 100.0,
     [double]$HighMemoryPercent = 80.0,
+    [Alias('TempMinAgeHours')]
     [int]$MinTempAgeHours = 24,
     [string[]]$Providers = @('claude', 'codex'),
     [string]$ProjectFilter = '*',
