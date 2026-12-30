@@ -1415,7 +1415,13 @@ function Invoke-Clean {
         if ($Json) {
             Write-Output ([pscustomobject]@{ dry_run = (-not $Apply); items = @(); planned_bytes = 0L; reclaimed_bytes = 0L } | ConvertTo-Json -Depth 4)
         } else {
-            Write-Output 'No items eligible for cleanup. (-Mode Scan shows the full list)'
+            # Never finish silently: state what was scanned and that nothing is reclaimable.
+            $scannedBytes = 0L
+            try { $scannedBytes = [long]$Scan.TotalBytes } catch { $scannedBytes = 0L }
+            $scannedFiles = 0
+            try { $scannedFiles = [int]$Scan.TotalFiles } catch { $scannedFiles = 0 }
+            Write-Output ('Scanned {0} · files {1:N0} · findings {2}' -f (Format-ByteSize $scannedBytes), $scannedFiles, @($Scan.Findings).Count)
+            Write-Output 'No reclaimable candidates (0 B). Nothing was moved. (-Mode Scan shows the full list)'
         }
         return
     }
@@ -1441,7 +1447,7 @@ function Invoke-Clean {
             Write-Output ([pscustomobject]@{ dry_run = $true; items = $results.ToArray(); planned_bytes = $planned; reclaimed_bytes = 0L } | ConvertTo-Json -Depth 5)
         } else {
             Write-Output ''
-            Write-Output ('DRY-RUN - nothing was moved. Planned size: ' + (Format-ByteSize $planned))
+            Write-Output ('DRY-RUN - nothing was moved. Planned size: ' + (Format-ByteSize $planned) + ' (' + $eligible.Count + ' items)')
             Write-Output 'Apply for real (Recycle Bin): -Apply  · quarantine move: -Apply -QuarantineDir <folder>'
         }
         return
@@ -1690,6 +1696,13 @@ function Invoke-CleanMode {
         if (-not $WhatIfPreference) {
             $answer = Read-Host "Type DELETE to confirm permanent deletion"
             if ($answer -cne 'DELETE') { throw 'Permanent delete cancelled.' }
+        }
+    }
+    if (-not $Json) {
+        if ($Apply) {
+            Write-Output ('=== win-sweep Clean (APPLY) === scanning {0} root(s)...' -f @($Roots).Count)
+        } else {
+            Write-Output ('=== win-sweep Clean (DRY-RUN) === scanning {0} root(s)... nothing will be moved.' -f @($Roots).Count)
         }
     }
     $scan = Invoke-StorageScan -ScanRoots $Roots -MinAgeH $MinAgeHours -LockFreshM $LockFreshMinutes -SkipGit:$NoGit
