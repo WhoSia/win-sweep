@@ -2235,5 +2235,147 @@ class TempCleanTests(TempCase):
         self.assertEqual(data["mode"], "TempClean")
 
 
+class HygieneTests(TempCase):
+    """v0.4 -Mode Hygiene: Spotify prefs (.bak + storage.size=512), Brave Cache, VS Temp."""
+
+    def _empty(self) -> str:
+        d = os.path.join(self.tmp, "empty_temp")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def test_spotify_prefs_ok(self):
+        prefs = os.path.join(self.tmp, "prefs")
+        write_text(prefs, "volume=5\nstorage.size=512\n")
+        r = cc.analyze_hygiene(spotify_prefs=prefs, brave_user_data=os.path.join(self.tmp, "nobrave"),
+                               temp_root=self._empty())
+        sp = r["spotify"]
+        self.assertTrue(sp["exists"])
+        self.assertTrue(sp["ok"])
+        self.assertEqual(sp["current"], "512")
+        self.assertEqual(sp["action"], "none")
+
+    def test_spotify_prefs_dry_run_then_apply_with_bak(self):
+        prefs = os.path.join(self.tmp, "prefs")
+        write_text(prefs, "volume=5\nstorage.size=0\n")
+        plan = cc.analyze_hygiene(spotify_prefs=prefs, brave_user_data=os.path.join(self.tmp, "nobrave"),
+                                  temp_root=self._empty())
+        self.assertFalse(plan["spotify"]["ok"])
+        self.assertEqual(plan["spotify"]["current"], "0")
+        self.assertEqual(plan["spotify"]["action"], "set_storage_size_512")
+        dry = cc.execute_hygiene(plan)
+        self.assertFalse(dry["applied"])
+        self.assertFalse(dry["spotify"]["changed"])
+        with open(prefs, encoding="utf-8") as fh:
+            self.assertIn("storage.size=0", fh.read())
+        res = cc.execute_hygiene(plan, apply=True)
+        self.assertTrue(res["applied"])
+        self.assertTrue(res["spotify"]["changed"])
+        self.assertEqual(res["spotify"]["current"], "512")
+        self.assertTrue(res["spotify"]["backup_path"].endswith(".bak"))
+        with open(prefs, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("storage.size=512", body)
+        self.assertIn("volume=5", body)
+        with open(prefs + ".bak", encoding="utf-8") as fh:
+            self.assertIn("storage.size=0", fh.read())
+        text = cc.render_hygiene_report(res)
+        self.assertIn("win-sweep Hygiene (APPLY)", text)
+        self.assertIn("Spotify prefs", text)
+
+    def test_spotify_prefs_appends_missing_line(self):
+        prefs = os.path.join(self.tmp, "prefs")
+        write_text(prefs, "volume=5\n")
+        plan = cc.analyze_hygiene(spotify_prefs=prefs, brave_user_data=os.path.join(self.tmp, "nobrave"),
+                                  temp_root=self._empty())
+        self.assertEqual(plan["spotify"]["current"], "")
+        res = cc.execute_hygiene(plan, apply=True)
+        self.assertTrue(res["spotify"]["changed"])
+        with open(prefs, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("volume=5", body)
+        self.assertIn("storage.size=512", body)
+
+    def test_spotify_missing_file_is_not_created(self):
+        prefs = os.path.join(self.tmp, "no-such-prefs")
+        plan = cc.analyze_hygiene(spotify_prefs=prefs, brave_user_data=os.path.join(self.tmp, "nobrave"),
+                                  temp_root=self._empty())
+        self.assertFalse(plan["spotify"]["exists"])
+        res = cc.execute_hygiene(plan, apply=True)
+        self.assertFalse(res["spotify"]["changed"])
+        self.assertFalse(os.path.exists(prefs))
+
+    def test_brave_cache_dirs_sum_warn_and_guidance(self):
+        brave = os.path.join(self.tmp, "Default")
+        for rel in ("Service Worker\\CacheStorage", "Code Cache", "GPUCache", "Cache\\Cache_Data"):
+            write_bytes(os.path.join(brave, *rel.split("\\"), "f.bin"), b"x" * 1000)
+        write_bytes(os.path.join(brave, "Login Data"), b"logins")
+        r = cc.analyze_hygiene(spotify_prefs=os.path.join(self.tmp, "nope"), brave_user_data=brave,
+                               temp_root=self._empty(), brave_max_gb=0.000001)
+        br = r["brave"]
+        self.assertEqual(len(br["dirs"]), 4)
+        self.assertEqual(br["total_bytes"], 4000)
+        self.assertTrue(br["warn"])
+        self.assertEqual(br["alert"], "SIZE_LIMIT")
+        self.assertIn("Login Data", br["untouched"])
+        self.assertIn("Cached images and files", br["guidance"])
+        self.assertTrue(os.path.exists(os.path.join(brave, "Login Data")))
+        r_run = cc.analyze_hygiene(spotify_prefs=os.path.join(self.tmp, "nope"), brave_user_data=brave,
+                                   temp_root=self._empty(), brave_max_gb=0.000001, brave_running=True)
+        self.assertTrue(r_run["brave"]["running"])
+        self.assertIn("quit Brave yourself", r_run["brave"]["guidance"])
+        r_ok = cc.analyze_hygiene(spotify_prefs=os.path.join(self.tmp, "nope"), brave_user_data=brave,
+                                  temp_root=self._empty())
+        self.assertFalse(r_ok["brave"]["warn"])
+        self.assertEqual(r_ok["brave"]["total_gb"], round(4000 / cc.GIB, 4))
+        text = cc.render_hygiene_report(r_run)
+        self.assertIn("Brave Cache", text)
+        self.assertIn("SIZE_LIMIT WARNING", text)
+
+    def test_vs_temp_repeated_over_threshold(self):
+        troot = os.path.join(self.tmp, "temp_vs")
+        write_bytes(os.path.join(troot, "inst1", "setup.exe"), b"x" * 100)
+        write_bytes(os.path.join(troot, "inst2", "setup.exe"), b"x" * 100)
+        write_bytes(os.path.join(troot, "other", "file.txt"), b"z" * 10)
+        r = cc.analyze_hygiene(spotify_prefs=os.path.join(self.tmp, "nope"),
+                               brave_user_data=os.path.join(self.tmp, "nobrave"), temp_root=troot,
+                               vs_hygiene_gib=0.0000001)
+        vs = r["vs_temp"]
+        self.assertEqual(vs["folder_count"], 2)
+        self.assertTrue(vs["repeated"])
+        self.assertTrue(vs["warn"])
+        self.assertEqual(vs["alert"], "REPEATED_EXTRACTION")
+        self.assertIn("Visual Studio installer", vs["cause"])
+        self.assertIn("-Mode TempClean -Apply", vs["recommendation"])
+        text = cc.render_hygiene_report(r)
+        self.assertIn("VS Temp: 2 installer folders", text)
+        self.assertIn("recommendation:", text)
+        r_ok = cc.analyze_hygiene(spotify_prefs=os.path.join(self.tmp, "nope"),
+                                  brave_user_data=os.path.join(self.tmp, "nobrave"), temp_root=troot)
+        self.assertFalse(r_ok["vs_temp"]["warn"])
+
+    def test_scheduled_task_script_text_only(self):
+        txt = cc.render_scheduled_task_script()
+        self.assertIn("NOT registered automatically", txt)
+        self.assertIn("schtasks /Create", txt)
+        self.assertIn("TempClean -Apply", txt)
+        self.assertIn("-Mode Hygiene", txt)
+        self.assertNotIn("Register-ScheduledTask", txt)
+
+    def test_cli_hygiene_apply_json(self):
+        prefs = os.path.join(self.tmp, "prefs")
+        write_text(prefs, "storage.size=1024\n")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["hygiene", "--spotify-prefs", prefs,
+                          "--brave-user-data", os.path.join(self.tmp, "nobrave"),
+                          "--temp-root", self._empty(), "--emit-scheduled-task-script",
+                          "--apply", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["applied"])
+        self.assertTrue(data["spotify"]["changed"])
+        self.assertIn("schtasks /Create", data["scheduled_task_script"])
+
+
 if __name__ == "__main__":
     unittest.main()
