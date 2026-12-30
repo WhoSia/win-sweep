@@ -8,6 +8,7 @@
 - A 12-line drop-in contract for `AGENTS.md` / `CLAUDE.md`, so the sprawl does not happen in the first place.
 - **v0.2.0**: read-only `StorageMonitor v2.1`, `MemoryMonitor v1.2` (`MemoryTrend` / `Orphans`), `ArchiveVerify` (Drive ZIP/SHA-256 round-trip), `TempDryRun`, the `DiagOutputDir` bypass guard, and a windowless opt-in scheduled-task wrapper.
 - **v0.3.0**: unified **`-Mode AgentSessions`** (Claude `\.claude\projects\*` + Codex `\.codex`, dry-run default, `-Apply` only, `-KeepDays`, `-ProjectFilter`, `-ArchiveTo <zip>` with SHA-256 verification before any deletion, `.chatgpt-projects` report-only, hard-protected `auth.json`/config/skills never opened), plus harvested telemetry: **Brave Service Worker Cache (>5 GiB warning)**, **VS Temp repeated installer folders (`REPEATED_EXTRACTION`)** in `Status`/`Scan`/`StorageMonitor`, and atomic writes that never leak `.tmp` files on a failed `[IO.File]::Replace`.
+- **v0.4.0**: **`-Mode TempClean`** (dry-run default; `-Apply` recycles `>24h` `User Temp` candidates — `-TempMinAgeHours`/`-MinTempAgeHours`, 1h floor — targets `VS_INSTALLER`, `PYTEST_OF`, `VSCODE_STABLE_USER`, `PIP_NPM`, `TMP_NODE`, `OTHER`; guards `claude`/`pickle`, SSH, socket, auth, `DiagOutputDir`; a locked file is counted and skipped), **`-Mode Hygiene`** (Spotify `prefs` `.bak` + `storage.size=512` with `-Apply`; Brave Cache dirs over `-BraveMaxGB`; VS Temp repeated extraction over `-VSHygieneGiB` cause report; `-EmitScheduledTaskScript` prints an opt-in script — never registers), and **`-Mode RepoAudit`** (Documents `X` vs `X-main`/`X-Lab` + same-`origin` duplicates, protected repos e.g. `K-PoF RnE`, 100% report-only).
 
 > **v0.2.0 status — real Windows first run (2026-12-30, Windows 11, Windows PowerShell 5.1.26100).**
 > The first real run (`-Mode Scan -Roots "$env:USERPROFILE\Downloads"`) passed: `98.2 GB · 399 files · 0.16s`. `-Mode Status` and `-Mode Memory` crashed with `System.ArgumentException: 인수 형식이 일치하지 않습니다` — that was PowerShell/PowerShell#27558 (`@(New-Object List[object])` in PS 5.1) and is fixed in `52f5421`; `Clean` now always prints a heading and a `No reclaimable candidates (0 B).` summary (`c79a40c`). Every mode is exercised on `windows-latest` with Windows PowerShell 5.1 by `.github/workflows/windows-ci.yml` → `scripts/ci-windows.ps1` (source of the workflow file: `scripts/windows-ci.workflow.yml`, because the app connection cannot push workflow files).
@@ -136,10 +137,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\kimwo\win-sweep\win
 
 Atomic writes (`Write-TextFileAtomic`, snapshots, monitor status/history) now use a unique temp name and delete it in `finally` when `[IO.File]::Replace` fails — no `.tmp` leak (root cause found in `LEGACY_MONITORS_BACKUP_20261231`: MemoryMonitor left 76 `.tmp` files). `-TempRoot` / `-BraveUserData` override the folders for testing.
 
+### v0.4 TempClean · Hygiene · RepoAudit — paste these 3 lines
+
+```powershell
+# 1) TempClean dry-run (default, deletes NOTHING): VS installer extracts, pytest-of-*, vscode-stable-user-*, pip-*/npm-*, .tmp/.node
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode TempClean -TempMinAgeHours 24
+# 2) Hygiene dry-run (default): Spotify prefs, Brave Cache dirs, VS Temp repeated extraction -> report
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Hygiene -BraveMaxGB 5 -VSHygieneGiB 2
+# 3) RepoAudit (report only): Documents duplicate candidates + protected main repos
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode RepoAudit -ProtectedRepo "K-PoF RnE"
+
+# Apply (opt-in): Recycle Bin clean · Spotify prefs .bak+512 · opt-in scheduled-task script TEXT (never registered)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode TempClean -Apply
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Hygiene -Apply
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Hygiene -EmitScheduledTaskScript
+```
+
+- **TempClean** keeps every `TempDryRun` guard (`DiagOutputDir` bypass, `.win_sweep_hold`, sensitive files, fresh locks, reparse) and adds `claude`/`pickle` temp items (`PROTECTED_AGENT`), SSH agent sockets (`PROTECTED_SSH`), `*.sock` (`PROTECTED_SOCKET`), auth/token/credential temp items (`PROTECTED_AUTH`) and paths named by a running process command line (`ACTIVE_PROCESS`). Age must exceed `-MinTempAgeHours` (alias `-TempMinAgeHours`, default 24, clamped to a 1-hour floor). `-Apply` sends safe candidates to the **Recycle Bin** (default); `-Permanent` needs `-Apply -Force` plus typing `DELETE`; a locked item is counted (`locked_count`) and skipped — the sweep never aborts. JSONL audit rows use `action=tempclean`.
+- **Hygiene**: Spotify `prefs` → `.bak` backup then `storage.size=512` (only with `-Apply`; 2026 clients may ignore the key). Brave Cache (`Service Worker\CacheStorage`, `Code Cache`, `GPUCache`, `Cache\Cache_Data`) over `-BraveMaxGB` (default 5) warns and says whether Brave is running — never kills Brave, never touches `Login Data`, `Cookies`, `Bookmarks`, `Extensions`. VS Temp installer folders over `-VSHygieneGiB` (default 2) print cause + recommended action. `-EmitScheduledTaskScript` only prints the script and its `schtasks /Create` line.
+- **RepoAudit** is 100% report-only: protected repos (`-ProtectedRepo`, default `K-PoF RnE`) are flagged, similar names (`X` vs `X-main`, `X` vs `X-Lab`) and repos sharing one normalized `git remote get-url origin` are grouped. Nothing is deleted or moved.
+
 ### Any OS — Python 3.10+ reference core (no dependencies)
 
 ```bash
-python3 -B -m unittest -v test_cleaner_core.py          # 132 tests
+python3 -B -m unittest -v test_cleaner_core.py          # 153 tests
 python3 -B benchmark_cleaner.py                          # synthetic benchmark (temp tree removed on exit)
 
 python3 -B cleaner_core.py scan --root ~/Projects --snapshot-dir ~/.win_sweep/snapshots
@@ -161,6 +182,10 @@ python3 -B cleaner_core.py agent-sessions --claude-root ~/.claude --codex-root ~
 python3 -B cleaner_core.py agent-sessions --providers claude --project-filter "*dispatch*"
 python3 -B cleaner_core.py agent-sessions --apply --archive-to /tmp/agent-sessions.zip --json
 python3 -B cleaner_core.py highlights --temp-root /tmp --json   # Brave SW Cache + VS Temp
+python3 -B cleaner_core.py temp-clean --temp-root /tmp --json            # v0.4 TempClean plan (dry-run)
+python3 -B cleaner_core.py hygiene --apply --json                        # v0.4 Spotify prefs .bak+512 (Brave/VS report only)
+python3 -B cleaner_core.py hygiene --emit-scheduled-task-script          # opt-in script text only
+python3 -B cleaner_core.py repo-audit --documents-root ~/Documents --json  # v0.4 report-only duplicates
 ```
 
 ## Modes (`win-sweep.ps1`)
@@ -180,12 +205,16 @@ python3 -B cleaner_core.py highlights --temp-root /tmp --json   # Brave SW Cache
 | `TempDryRun` | v0.2 safe Temp cleanup dry-run: classifies top-level entries (`CANDIDATE` / `RECENT` / `PROTECTED_DIAG_BYPASS` / `PROTECTED_HOLD` / `PROTECTED_SENSITIVE` / `ACTIVE_LOCK` / `REPARSE_SKIPPED`). Never deletes. |
 | `AgentSessions` | v0.3 Claude + Codex session cleanup. **DRY-RUN default**; `-Apply` deletes only stale candidates (`-KeepDays 7` default), `-ArchiveTo <zip>` creates + SHA-256-verifies a ZIP before deleting. `.chatgpt-projects` is report-only; `auth.json`, config, skills, memories, rules are hard-protected and never opened. |
 | `ClaudeProjects` | v0.3 alias for `-Mode AgentSessions -Providers claude`. |
+| `TempClean` | v0.4 safe `User Temp` cleaner. **DRY-RUN default**; `-Apply` recycles safe candidates (Recycle Bin default, `-Permanent -Apply -Force` + typing `DELETE`). Targets `VS_INSTALLER` / `PYTEST_OF` / `VSCODE_STABLE_USER` / `PIP_NPM` / `TMP_NODE` / `OTHER`; `>24h` (`-MinTempAgeHours`, alias `-TempMinAgeHours`, floor 1h); protects `DiagOutputDir`, hold, sensitive, fresh lock, `claude`/`pickle`, SSH, socket, auth, active-process paths; locked items counted and skipped. |
+| `Hygiene` | v0.4 recurrence prevention. DRY-RUN default; `-Apply` backs up Spotify `prefs` (`.bak`) and sets `storage.size=512`. Brave Cache (`CacheStorage`, `Code Cache`, `GPUCache`, `Cache\Cache_Data`) over `-BraveMaxGB` (5) → warn + running check (no kill, no login/cookie/bookmark/extension touch). VS Temp > `-VSHygieneGiB` (2) → cause + recommendation. `-EmitScheduledTaskScript` emits script text only. |
+| `RepoAudit` | v0.4 `Documents` audit, 100% report-only: protected repos (`-ProtectedRepo`, default `K-PoF RnE`), similar names (`X` vs `X-main`/`X-Lab`) and same-`origin` git remotes are reported as duplicate candidates. Deletes nothing. |
 
 New v0.2 parameters: `-MonitorDir` (default `%LOCALAPPDATA%\WinSweep\monitor`), `-ArchiveDir`, `-DriveDir`, `-TempRoot`,
 `-TempLimitGiB 2.0`, `-GrowthLimitGiB 0.5`, `-RetentionDays 30`, `-MemoryRetentionDays 14`, `-LowDiskFreeGiB 100`,
 `-HighMemoryPercent 80`, `-MinTempAgeHours 24`, `-Quiet`, `-InstallTask`, `-UninstallTask`.
 v0.3 parameters: `-Providers claude,codex`, `-ProjectFilter <glob>`, `-KeepDays 7`, `-ArchiveTo <zip>`, `-ClaudeRoot`,
 `-CodexRoot`, `-BraveUserData`, `-BraveCacheWarnGiB 5.0`, `-VSTempWarnGiB 0.5`.
+v0.4 parameters: `-SpotifyPrefsPath`, `-DocumentsRoot`, `-ProtectedRepo` (default `K-PoF RnE`), `-BraveMaxGB 5.0`, `-VSHygieneGiB 2.0`, `-EmitScheduledTaskScript`; `-MinTempAgeHours` also accepts the alias `-TempMinAgeHours` (floor 1h).
 
 Memory alert thresholds (`win-sweep.ps1` `Resolve-MemoryAlerts` ≡ `cleaner_core.py analyze_memory_snapshot`):
 `CRITICAL` only when RAM used ≥ 85% (`-CritUsedPercent`) or free < 4 GiB (`-CritFreeGiB`); `WARN` when used ≥ 70%
@@ -239,7 +268,7 @@ Clean up the paths, caches and intermediate output you created before you leave.
 ```text
 win-sweep.ps1                    Windows tool: Status / Memory / Watch / Scan / Clean / GenCommands + v0.2 StorageMonitor / MemoryTrend / Orphans / ArchiveVerify / TempDryRun (UTF-8 BOM + CRLF)
 cleaner_core.py                  Python reference core + CLI (same rules as the script, testable anywhere)
-test_cleaner_core.py             unittest suite (106 tests; real temp files and real git repositories)
+test_cleaner_core.py             unittest suite (153 tests; real temp files and real git repositories)
 benchmark_cleaner.py             synthetic "messy laptop" benchmark (builds, measures, removes its temp tree)
 scripts/ci-windows.ps1           Windows CI driver (PowerShell 5.1 child processes + Python unittest)
 scripts/hidden-run.vbs           windowless launcher for the opt-in scheduled tasks
@@ -254,10 +283,10 @@ LICENSE                          MIT
 
 | Check | Result |
 |---|---|
-| `python3 -B -m unittest -v test_cleaner_core.py` | **106 / 106 passing** (53 v0.1 + 53 v0.2) |
+| `python3 -B -m unittest -v test_cleaner_core.py` | **153 / 153 passing** (v0.1–v0.4; 9 TempClean + 8 Hygiene + 4 RepoAudit) |
 | `python3 -B benchmark_cleaner.py` | 18,152 files · 1,014 folders · 100.1 MB → ~0.08 s scan, 92.8 MB reclaimable, temp tree removed |
 | `win-sweep.ps1` on Windows 11 / Windows PowerShell 5.1 (2026-12-30, first run) | `Scan` OK (`98.2 GB · 399 files · 0.16s`); `Status`/`Memory` `ArgumentException` root cause PowerShell#27558 → fixed; `Clean` heading + empty-result summary added |
-| `.github/workflows/windows-ci.yml` (windows-latest, PowerShell 5.1 + Python) | runs `scripts/ci-windows.ps1`: parse check, Status, Memory, Memory -Json, Scan ×2, Clean dry-run, GenCommands, Clean empty-result, Watch, StorageMonitor ×2, TempDryRun, MemoryTrend ×2, Orphans, hidden-run.vbs, InstallTask -WhatIf, ArchiveVerify PASS + tampered FAIL, Python unittest, py_compile |
+| `.github/workflows/windows-ci.yml` (windows-latest, PowerShell 5.1 + Python) | runs `scripts/ci-windows.ps1`: parse check, Status, Memory, Memory -Json, Scan ×2, Clean dry-run, GenCommands, Clean empty-result, Watch, StorageMonitor ×2, TempDryRun, MemoryTrend ×2, Orphans, hidden-run.vbs, InstallTask -WhatIf, ArchiveVerify PASS + tampered FAIL, AgentSessions ×8, TempClean ×6 (guards, 1h floor, Recycle Bin apply, audit jsonl), Hygiene ×5 (.bak apply, opt-in script text only), RepoAudit ×3 (protected/SIMILAR_NAME/SAME_REMOTE), Python unittest, py_compile — 50/50 PASS |
 
 ## License
 
