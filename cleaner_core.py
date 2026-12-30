@@ -29,6 +29,7 @@ CLI examples
   python3 cleaner_core.py temp-dryrun --temp-root <dir>                        # v0.2 dry-run only
   python3 cleaner_core.py agent-sessions [--apply --archive-to clean.zip]      # v0.3 dry-run default
   python3 cleaner_core.py highlights --temp-root <dir> --json                  # v0.3 Brave SW + VS Temp
+  python3 cleaner_core.py temp-clean --temp-root <dir> [--json]                # v0.4 TempClean plan (dry-run)
 """
 from __future__ import annotations
 
@@ -2246,7 +2247,200 @@ def render_temp_dryrun_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 8b. AgentSessions v0.3 (.claude / .codex session cleanup; dry-run default)
+# 8b. v0.4 TempClean (safe Temp cleanup; dry-run default, Recycle Bin apply)
+# ---------------------------------------------------------------------------
+
+DEFAULT_TEMP_MIN_AGE_HOURS = 24.0
+TEMP_MIN_AGE_FLOOR_HOURS = 1.0
+TEMP_CLEAN_PRIORITY = ("VS_INSTALLER", "PYTEST_OF", "VSCODE_STABLE_USER", "PIP_NPM", "TMP_NODE", "OTHER")
+_TEMP_CLEAN_PRIORITY_INDEX = {name: idx for idx, name in enumerate(TEMP_CLEAN_PRIORITY)}
+_TEMP_AGENT_RE = re.compile(r"(claude|pickle)", re.IGNORECASE)
+_TEMP_SSH_RE = re.compile(r"(^ssh-|^ssh$|ssh-agent)", re.IGNORECASE)
+_TEMP_SOCKET_RE = re.compile(r"(\.sock$|^sock|socket)", re.IGNORECASE)
+_TEMP_AUTH_RE = re.compile(
+    r"(^|[-_.])(auth|authn|token|credential|credentials|secret|passwd|password|session)([-_.0-9]|$)",
+    re.IGNORECASE,
+)
+
+
+def clamp_temp_min_age_hours(value: float) -> float:
+    """TempClean never runs below the 1-hour floor (same guard as win-sweep.ps1)."""
+    v = float(value)
+    return TEMP_MIN_AGE_FLOOR_HOURS if v < TEMP_MIN_AGE_FLOOR_HOURS else v
+
+
+def classify_temp_clean_target(name: str, *, is_dir: bool = False,
+                               vs_installer_extract: bool = False) -> str:
+    """Priority target class for a Temp entry (parity: PS Get-TempCleanTarget)."""
+    nl = (name or "").lower()
+    if vs_installer_extract or (is_dir and nl == "vs"):
+        return "VS_INSTALLER"
+    if nl.startswith("pytest-of-"):
+        return "PYTEST_OF"
+    if nl.startswith("vscode-stable-user-"):
+        return "VSCODE_STABLE_USER"
+    if nl.startswith("pip-") or nl.startswith("npm-"):
+        return "PIP_NPM"
+    if (not is_dir) and (nl.endswith(".tmp") or nl.endswith(".node")):
+        return "TMP_NODE"
+    return "OTHER"
+
+
+def temp_clean_extra_protection(name: str) -> str:
+    """Extra TempClean guards (parity: PS Get-TempExtraProtection). '' means no block."""
+    if _TEMP_AGENT_RE.search(name or ""):
+        return "PROTECTED_AGENT"
+    if _TEMP_SSH_RE.search(name or ""):
+        return "PROTECTED_SSH"
+    if _TEMP_SOCKET_RE.search(name or ""):
+        return "PROTECTED_SOCKET"
+    if _TEMP_AUTH_RE.search(name or ""):
+        return "PROTECTED_AUTH"
+    return ""
+
+
+def plan_temp_clean(temp_root: str, *, min_age_hours: float = DEFAULT_TEMP_MIN_AGE_HOURS,
+                    now: Optional[float] = None, lock_fresh_minutes: float = 60.0,
+                    active_paths: Optional[Iterable[str]] = None) -> dict:
+    """Classify Temp entries for v0.4 TempClean. Nothing is deleted here.
+
+    On top of the TempDryRun guards (DiagOutputDir bypass, hold, sensitive, fresh
+    lock, reparse) TempClean blocks claude/pickle temp items, SSH agent sockets,
+    socket files and auth/token/credential temp items, plus paths mentioned by a
+    running process command line (active_paths)."""
+    requested = float(min_age_hours)
+    effective = clamp_temp_min_age_hours(requested)
+    base = analyze_temp_cleanup(temp_root, min_age_hours=effective, now=now,
+                                lock_fresh_minutes=lock_fresh_minutes)
+    active = [str(p).lower() for p in (active_paths or []) if str(p)]
+    items = base["items"]
+    for it in items:
+        it["target"] = classify_temp_clean_target(
+            it["name"], is_dir=(it["kind"] == "dir"),
+            vs_installer_extract=bool(it.get("vs_installer_extract")))
+        it["status"] = "planned"
+        if it["class"] == "CANDIDATE":
+            prot = temp_clean_extra_protection(it["name"])
+            if prot:
+                it["class"] = prot
+            elif any(a in it["path"].lower() for a in active):
+                it["class"] = "ACTIVE_PROCESS"
+    candidates = [i for i in items if i["class"] == "CANDIDATE"]
+    candidates.sort(key=lambda i: (_TEMP_CLEAN_PRIORITY_INDEX.get(i["target"], 99),
+                                   -int(i["bytes"]), i["name"].lower()))
+    others = [i for i in items if i["class"] != "CANDIDATE"]
+    others.sort(key=lambda i: (-int(i["bytes"]), i["name"].lower()))
+    targets = []
+    for tname in TEMP_CLEAN_PRIORITY:
+        members = [c for c in candidates if c["target"] == tname]
+        if members:
+            targets.append({"target": tname, "count": len(members),
+                            "bytes": sum(int(c["bytes"]) for c in members)})
+    return {
+        "mode": "TempClean",
+        "temp_root": base["temp_root"],
+        "min_age_hours": effective,
+        "min_age_requested": requested,
+        "min_age_clamped": bool(effective != requested),
+        "scanned_at": base["scanned_at"],
+        "items": candidates + others,
+        "candidates": candidates,
+        "targets": targets,
+        "candidate_count": len(candidates),
+        "candidate_bytes": sum(int(c["bytes"]) for c in candidates),
+        "protected_count": sum(1 for i in items if i["class"].startswith("PROTECTED")),
+        "active_count": sum(1 for i in items if i["class"] == "ACTIVE_PROCESS"),
+        "dry_run": True,
+        "applied": False,
+        "permanent": False,
+        "deleted_count": 0,
+        "deleted_bytes": 0,
+        "locked_count": 0,
+        "failed_count": 0,
+        "errors": [],
+        "note": "DRY-RUN - nothing will be moved. Pass --apply to recycle safe candidates.",
+    }
+
+
+def execute_temp_clean(plan: dict, *, apply: bool = False, permanent: bool = False,
+                       recycle_fn: Optional[Callable[[str], None]] = None,
+                       delete_fn: Optional[Callable[[str], None]] = None) -> dict:
+    """Apply a TempClean plan. Recycle Bin only unless an explicit delete_fn is
+    supplied for permanent mode (the Python core never permanently deletes by
+    itself). A locked item is counted and skipped - it never aborts the sweep."""
+    result = json.loads(json.dumps(plan))
+    result["applied"] = False
+    result["dry_run"] = True
+    if not apply:
+        return result
+    if permanent and delete_fn is None:
+        raise ValueError("permanent TempClean needs an explicit delete_fn; default is the Recycle Bin")
+    root = result.get("temp_root", "")
+    for c in result["candidates"]:
+        path = c["path"]
+        if not root or not _is_within(path, root) or is_protected_path(path):
+            c["status"] = "refused"
+            result["errors"].append(f"REFUSED: {path}")
+            continue
+        if not os.path.lexists(path):
+            c["status"] = "missing"
+            continue
+        try:
+            if permanent:
+                delete_fn(path)
+                c["status"] = "deleted_permanent"
+            else:
+                if recycle_fn is None:
+                    raise RuntimeError("NO_RECYCLE_HANDLER")
+                recycle_fn(path)
+                c["status"] = "recycled"
+            result["deleted_count"] += 1
+            result["deleted_bytes"] += int(c["bytes"])
+        except PermissionError as exc:
+            c["status"] = "locked"
+            c["reason"] = str(exc)
+            result["locked_count"] += 1
+            result["errors"].append(f"LOCKED: {path}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - isolate every item failure
+            c["status"] = "failed"
+            c["reason"] = str(exc)
+            result["failed_count"] += 1
+            result["errors"].append(f"FAILED: {path}: {exc}")
+    result["applied"] = True
+    result["dry_run"] = False
+    result["permanent"] = bool(permanent)
+    result["note"] = ("APPLIED - recycled safe candidates." if not permanent
+                      else "APPLIED - permanent delete of safe candidates.")
+    return result
+
+
+def render_temp_clean_report(result: dict) -> str:
+    label = "APPLY" if result.get("applied") else "DRY-RUN"
+    lines = [f"=== win-sweep TempClean ({label}) === root {result['temp_root'] or '-'} · "
+             f"min age {result['min_age_hours']:g}h · entries {len(result['items'])} · "
+             f"candidates {result['candidate_count']} ({human_bytes(result['candidate_bytes'])}) · "
+             f"protected {result['protected_count']}"]
+    if result.get("min_age_clamped"):
+        lines.append(f"note: -TempMinAgeHours clamped to {result['min_age_hours']:g}h "
+                     f"(requested {result['min_age_requested']:g}h; floor 1h).")
+    if not result.get("applied"):
+        lines.append("DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).")
+    for it in result["items"]:
+        extra = " (VS installer extraction folder)" if it.get("vs_installer_extract") else ""
+        lines.append(f"  [{it['class']:22}] {it['name']} · {human_bytes(it['bytes'])} · "
+                     f"age {it['age_hours']:.1f}h · files {it['files']} · target {it.get('target', 'OTHER')}{extra}")
+    if not result["items"]:
+        lines.append("  (temp root is empty or missing)")
+    if result.get("applied"):
+        lines.append(f"APPLIED - recycled {result['deleted_count']} · {human_bytes(result['deleted_bytes'])} · "
+                     f"locked {result['locked_count']} · failed {result['failed_count']}")
+    for err in result.get("errors", []):
+        lines.append("  ! " + err)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 8c. AgentSessions v0.3 (.claude / .codex session cleanup; dry-run default)
 # ---------------------------------------------------------------------------
 
 def _iso_from_ts(ts: float) -> str:
@@ -3349,6 +3543,16 @@ def _cmd_temp_dryrun(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_temp_clean(args: argparse.Namespace) -> int:
+    result = plan_temp_clean(args.temp_root, min_age_hours=args.min_age_hours,
+                             active_paths=args.active_path or [])
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_temp_clean_report(result))
+    return 0
+
+
 def _cmd_agent_sessions(args: argparse.Namespace) -> int:
     providers = [p.strip().lower() for p in str(args.providers or "claude,codex").split(",") if p.strip()]
     try:
@@ -3467,6 +3671,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     td.add_argument("--min-age-hours", type=float, default=24.0)
     td.add_argument("--json", action="store_true")
     td.set_defaults(func=_cmd_temp_dryrun)
+
+    tc = sub.add_parser("temp-clean", help="v0.4 TempClean plan (dry-run; apply lives in win-sweep.ps1)")
+    tc.add_argument("--temp-root", required=True)
+    tc.add_argument("--min-age-hours", type=float, default=DEFAULT_TEMP_MIN_AGE_HOURS)
+    tc.add_argument("--active-path", action="append", default=None,
+                    help="path mentioned by a running process (marks ACTIVE_PROCESS)")
+    tc.add_argument("--json", action="store_true")
+    tc.set_defaults(func=_cmd_temp_clean)
 
     ag = sub.add_parser("agent-sessions",
                         help="v0.3 Claude/Codex session cleanup (dry-run default; --apply to delete)")
