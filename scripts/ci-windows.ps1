@@ -706,6 +706,114 @@ Invoke-Stage -Name 'TempClean -Apply second pass (nothing left)' -Body {
 }
 
 # -----------------------------------------------------------------------------
+# 2d. v0.4 Hygiene (Spotify prefs .bak+512, Brave Cache dirs, VS Temp cause)
+# -----------------------------------------------------------------------------
+Invoke-Stage -Name 'Build Hygiene fixture' -Body {
+    $sp = Join-Path $stateDir 'spotify-prefs'
+    [System.IO.File]::WriteAllText($sp, "volume=5`nstorage.size=0`n", [System.Text.Encoding]::UTF8)
+    $braveH = Join-Path $stateDir 'brave-hygiene'
+    if (Test-Path -LiteralPath $braveH) { Remove-Item -LiteralPath $braveH -Recurse -Force }
+    $ascii = [System.Text.Encoding]::ASCII
+    foreach ($rel in @('Service Worker\CacheStorage', 'Code Cache', 'GPUCache', 'Cache\Cache_Data')) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $braveH $rel) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $braveH ($rel + '\f.bin')), ('x' * 1000), $ascii)
+    }
+    [System.IO.File]::WriteAllText((Join-Path $braveH 'Login Data'), 'logins', $ascii)
+    $vsH = Join-Path $stateDir 'vs-hygiene'
+    if (Test-Path -LiteralPath $vsH) { Remove-Item -LiteralPath $vsH -Recurse -Force }
+    foreach ($d in @('inst1', 'inst2')) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $vsH $d) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $vsH ($d + '\setup.exe')), ('x' * 100), $ascii)
+    }
+    Write-Host "hygiene fixtures: $sp $braveH $vsH"
+}
+
+Invoke-Stage -Name 'Hygiene dry-run (-Json)' -Body {
+    $sp = Join-Path $stateDir 'spotify-prefs'
+    $braveH = Join-Path $stateDir 'brave-hygiene'
+    $vsH = Join-Path $stateDir 'vs-hygiene'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'Hygiene', '-SpotifyPrefsPath', $sp, '-BraveUserData', $braveH,
+        '-TempRoot', $vsH, '-BraveMaxGB', '0.000001', '-VSHygieneGiB', '0.0000001', '-AuditDir', $auditDir, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ($obj.dry_run -ne $true -or $obj.applied -eq $true) { throw 'Hygiene dry-run flags wrong' }
+    if ($obj.spotify.exists -ne $true -or $obj.spotify.ok -ne $false) { throw 'spotify prefs state wrong' }
+    if ([string]$obj.spotify.current -ne '0') { throw ("spotify current expected 0, got " + $obj.spotify.current) }
+    if ([string]$obj.spotify.action -ne 'set_storage_size_512') { throw 'spotify action wrong' }
+    if ($obj.spotify.changed -eq $true) { throw 'dry-run must not change spotify prefs' }
+    if ([long]$obj.brave.total_bytes -ne 4000) { throw ("brave total_bytes expected 4000, got " + $obj.brave.total_bytes) }
+    if ($obj.brave.warn -ne $true) { throw 'brave warn missing' }
+    if (@($obj.brave.dirs).Count -ne 4) { throw 'brave cache dirs expected 4' }
+    if ([int]$obj.vs_temp.folder_count -ne 2) { throw 'vs_temp folder_count expected 2' }
+    if ($obj.vs_temp.warn -ne $true -or $obj.vs_temp.repeated -ne $true) { throw 'vs_temp warn/repeated missing' }
+    if ([string]$obj.vs_temp.cause -notmatch 'Visual Studio installer') { throw 'vs_temp cause missing' }
+    if ([string]$obj.vs_temp.recommendation -notmatch 'TempClean -Apply') { throw 'vs_temp recommendation missing' }
+    $body = [System.IO.File]::ReadAllText($sp)
+    if ($body -notmatch 'storage\.size=0') { throw 'dry-run modified spotify prefs' }
+    if (Test-Path -LiteralPath ($sp + '.bak')) { throw 'dry-run created prefs .bak' }
+    Write-Host ("hygiene brave_bytes={0} vs_folders={1}" -f $obj.brave.total_bytes, $obj.vs_temp.folder_count)
+}
+
+Invoke-Stage -Name 'Hygiene dry-run (text)' -Body {
+    $sp = Join-Path $stateDir 'spotify-prefs'
+    $braveH = Join-Path $stateDir 'brave-hygiene'
+    $vsH = Join-Path $stateDir 'vs-hygiene'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'Hygiene', '-SpotifyPrefsPath', $sp, '-BraveUserData', $braveH,
+        '-TempRoot', $vsH, '-BraveMaxGB', '0.000001', '-VSHygieneGiB', '0.0000001')
+    Assert-Contains $t 'win-sweep Hygiene (DRY-RUN)'
+    Assert-Contains $t 'Spotify prefs'
+    Assert-Contains $t 'Brave Cache'
+    Assert-Contains $t 'SIZE_LIMIT WARNING'
+    Assert-Contains $t 'VS Temp: 2 installer folders'
+    Assert-Contains $t 'recommendation:'
+    Assert-Contains $t 'NOT registered'
+}
+
+Invoke-Stage -Name 'Hygiene -Apply (backup .bak then storage.size=512)' -Body {
+    $sp = Join-Path $stateDir 'spotify-prefs'
+    $braveH = Join-Path $stateDir 'brave-hygiene'
+    $vsH = Join-Path $stateDir 'vs-hygiene'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'Hygiene', '-SpotifyPrefsPath', $sp, '-BraveUserData', $braveH,
+        '-TempRoot', $vsH, '-BraveMaxGB', '0.000001', '-VSHygieneGiB', '0.0000001', '-Apply', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ($obj.applied -ne $true) { throw 'Hygiene apply not applied' }
+    if ($obj.spotify.changed -ne $true -or $obj.spotify.ok -ne $true) { throw 'spotify not updated' }
+    if ([string]$obj.spotify.current -ne '512') { throw 'spotify current not 512' }
+    if ([string]$obj.spotify.backup_path -notmatch '\.bak$') { throw 'spotify backup_path missing' }
+    $body = [System.IO.File]::ReadAllText($sp)
+    if ($body -notmatch 'storage\.size=512') { throw 'storage.size=512 not written' }
+    if ($body -notmatch 'volume=5') { throw 'unrelated prefs line lost' }
+    $bak = [System.IO.File]::ReadAllText($sp + '.bak')
+    if ($bak -notmatch 'storage\.size=0') { throw '.bak does not hold the original prefs' }
+    if ([System.IO.File]::ReadAllText((Join-Path $braveH 'Login Data')) -ne 'logins') { throw 'brave Login Data touched' }
+    if (-not (Test-Path -LiteralPath (Join-Path $braveH 'Service Worker\CacheStorage\f.bin'))) { throw 'brave cache removed by Hygiene' }
+    if (-not (Test-Path -LiteralPath (Join-Path $vsH 'inst1\setup.exe'))) { throw 'vs temp removed by Hygiene' }
+    $auditFile = Join-Path $auditDir ('audit-' + (Get-Date -Format 'yyyy-MM-dd') + '.jsonl')
+    $auditText = Get-Content -LiteralPath $auditFile -Raw
+    if ($auditText -notmatch '"action":"hygiene"') { throw 'hygiene audit entry missing' }
+    $t2 = Invoke-WinSweep -Arguments @('-Mode', 'Hygiene', '-SpotifyPrefsPath', $sp, '-BraveUserData', $braveH,
+        '-TempRoot', $vsH, '-AuditDir', $auditDir)
+    Assert-Contains $t2 'OK (512)'
+}
+
+Invoke-Stage -Name 'Hygiene -EmitScheduledTaskScript (text only, nothing registered)' -Body {
+    $sp = Join-Path $stateDir 'spotify-prefs'
+    $braveH = Join-Path $stateDir 'brave-hygiene'
+    $vsH = Join-Path $stateDir 'vs-hygiene'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'Hygiene', '-SpotifyPrefsPath', $sp, '-BraveUserData', $braveH,
+        '-TempRoot', $vsH, '-EmitScheduledTaskScript', '-Json')
+    $obj = $t | ConvertFrom-Json
+    $scr = [string]$obj.scheduled_task_script
+    if ($scr -notmatch 'NOT registered automatically') { throw 'scheduled script header missing' }
+    if ($scr -notmatch 'schtasks /Create') { throw 'schtasks line missing from emitted script' }
+    if ($scr -notmatch 'TempClean -Apply') { throw 'TempClean -Apply missing from emitted script' }
+    if ($scr -notmatch '-Mode Hygiene') { throw 'Hygiene step missing from emitted script' }
+    if ($scr -match 'Register-ScheduledTask') { throw 'emitted script must not register a task' }
+    $q = Invoke-NativeCapture -Exe 'schtasks' -Arguments @('/Query', '/TN', 'WinSweep-Hygiene')
+    Write-Host ("schtasks query exit code = " + $q.ExitCode)
+    if ($q.ExitCode -eq 0) { throw 'WinSweep-Hygiene scheduled task was unexpectedly registered' }
+}
+
+# -----------------------------------------------------------------------------
 # 3. Python reference core
 # -----------------------------------------------------------------------------
 Invoke-Stage -Name 'Python unit tests (test_cleaner_core.py)' -Body {
