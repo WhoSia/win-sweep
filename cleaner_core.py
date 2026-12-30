@@ -2714,7 +2714,8 @@ def analyze_repo_audit(documents_root: str, *, protected_repos: Iterable[str] = 
             except OSError:
                 origin = ""
             entries.append({"name": e.name, "path": e.path, "is_git": bool(is_git),
-                            "origin": origin, "protected": e.name.strip().lower() in prot_set})
+                            "origin": origin, "protected": e.name.strip().lower() in prot_set,
+                            "base": repo_base_name(e.name)})
     name_groups: dict[str, list[dict]] = {}
     remote_groups: dict[str, list[dict]] = {}
     for en in entries:
