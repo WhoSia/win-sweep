@@ -71,12 +71,25 @@
 
 .PARAMETER RunawayMB
     Warning threshold (MB) for a single process or a dev/AI group total. Default 2048.
+    Windows 'Memory Compression' is never a runaway; it is shown as informational Kernel Compression.
 
 .PARAMETER WslWarnMB
     vmmemWSL warning threshold (MB). Default 1024.
 
 .PARAMETER WarnFreePercent
-    Free RAM warning threshold (%). Default 10.
+    Free RAM LOW_MEMORY alert threshold (%). Default 10.
+
+.PARAMETER WarnUsedPercent
+    RAM used warning threshold (%). Default 70. At or above -> status WARN.
+
+.PARAMETER CritUsedPercent
+    RAM used critical threshold (%). Default 85. At or above -> status CRITICAL.
+
+.PARAMETER WarnFreeGiB
+    Free RAM warning threshold (GiB). Default 8. Below -> status WARN.
+
+.PARAMETER CritFreeGiB
+    Free RAM critical threshold (GiB). Default 4. Below -> status CRITICAL.
 
 .PARAMETER SnapshotDir
     Snapshot folder. Default %LOCALAPPDATA%\WinSweep\snapshots.
@@ -138,6 +151,10 @@ param(
     [int]$RunawayMB = 2048,
     [int]$WslWarnMB = 1024,
     [double]$WarnFreePercent = 10,
+    [double]$WarnUsedPercent = 70.0,
+    [double]$CritUsedPercent = 85.0,
+    [double]$WarnFreeGiB = 8.0,
+    [double]$CritFreeGiB = 4.0,
 
     [string]$SnapshotDir = (Join-Path $env:LOCALAPPDATA 'WinSweep\snapshots'),
     [string]$AuditDir = (Join-Path $env:LOCALAPPDATA 'WinSweep\audit'),
@@ -575,13 +592,29 @@ function Resolve-MemoryAlerts {
     $suggestions = New-Object 'System.Collections.Generic.List[string]'
     $usedPct = [double]$Snap.used_percent
     $freePct = 100.0 - $usedPct
+    $freeGiB = [double]$Snap.free_mb / 1024.0
     if ($freePct -lt $WarnFreePercent) {
         $alerts.Add(('LOW_MEMORY: free RAM {0:0.0}% (< {1:g}%), {2:0} MB free' -f $freePct, $WarnFreePercent, [double]$Snap.free_mb))
     }
+    $kernelCompression = [System.Collections.Generic.List[object]]::new()
     foreach ($p in @($Snap.top_processes)) {
         $ws = [double]$p.working_set_mb
         if ($ws -ge [double]$RunawayMB) {
-            $alerts.Add(('RUNAWAY_PROCESS: {0} (PID {1}) {2:0} MB' -f $p.name, $p.pid, $ws))
+            $pname = [string]$p.name
+            if ($pname.ToLowerInvariant() -eq 'memory compression') {
+                # Windows kernel memory compression (huge shared working set, private ~6 MB, CPU 0s)
+                # is normal system behaviour: informational Kernel Compression, never RUNAWAY_PROCESS.
+                $kernelCompression.Add([pscustomobject]@{
+                    category = 'Kernel Compression'
+                    name = $pname
+                    pid = $p.pid
+                    working_set_mb = $ws
+                    private_mb = [double]$p.private_mb
+                    cpu_s = [double]$p.cpu_s
+                })
+            } else {
+                $alerts.Add(('RUNAWAY_PROCESS: {0} (PID {1}) {2:0} MB' -f $pname, $p.pid, $ws))
+            }
         }
     }
     $devSet = @('node', 'python', 'python3', 'cargo', 'rustc', 'codex', 'claude', 'code', 'cursor', 'windsurf')
@@ -611,15 +644,19 @@ function Resolve-MemoryAlerts {
             if (-not $suggestions.Contains($devMsg)) { $suggestions.Add($devMsg) }
         }
     }
-    $status = 'OK'
-    if ($alerts.Count -gt 0) {
-        $hasRunaway = @($alerts | Where-Object { $_ -like 'RUNAWAY*' }).Count -gt 0
-        if ($freePct -lt ($WarnFreePercent / 2.0) -or $hasRunaway) { $status = 'CRITICAL' } else { $status = 'WARN' }
-    }
+    # Threshold-based RAM pressure: CRITICAL only at used >= 85% or free < 4 GiB;
+    # WARN at used >= 70% or free < 8 GiB. Other alerts lift OK -> WARN, never to CRITICAL.
+    $pressure = 'OK'
+    if ($usedPct -ge [double]$CritUsedPercent -or $freeGiB -lt [double]$CritFreeGiB) { $pressure = 'CRITICAL' }
+    elseif ($usedPct -ge [double]$WarnUsedPercent -or $freeGiB -lt [double]$WarnFreeGiB) { $pressure = 'WARN' }
+    $status = $pressure
+    if ($status -eq 'OK' -and $alerts.Count -gt 0) { $status = 'WARN' }
     return [pscustomobject]@{
         status = $status
+        pressure = $pressure
         alerts = @($alerts)
         suggestions = @($suggestions)
+        kernel_compression = $kernelCompression.ToArray()
         top_groups = $sortedGroups
         wsl_warn = $wslSeen
     }
@@ -658,7 +695,9 @@ function Write-MemoryReport {
     $lines.Add(('=== win-sweep Memory [{0}] {1} ===' -f $Analysis.status, $Snap.timestamp))
     $lines.Add(('RAM: used {0:0} MB / {1:0} MB ({2:0.0}%) · free {3:0} MB' -f [double]$Snap.used_mb, [double]$Snap.total_mb, [double]$Snap.used_percent, [double]$Snap.free_mb))
     if ($null -ne $Snap.commit_mb -and $null -ne $Snap.commit_limit_mb) {
-        $lines.Add(('Commit: {0:0} / {1:0} MB' -f [double]$Snap.commit_mb, [double]$Snap.commit_limit_mb))
+        $commitPct = 0.0
+        if ([double]$Snap.commit_limit_mb -gt 0) { $commitPct = ([double]$Snap.commit_mb / [double]$Snap.commit_limit_mb) * 100.0 }
+        $lines.Add(('Commit: {0:0} / {1:0} MB ({2:0.0}%)' -f [double]$Snap.commit_mb, [double]$Snap.commit_limit_mb, $commitPct))
     }
     $lines.Add('Top processes:')
     foreach ($p in @($Snap.top_processes)) {
@@ -669,6 +708,9 @@ function Write-MemoryReport {
         $lines.Add('Top groups: ' + ($parts -join ', '))
     }
     foreach ($a in @($Analysis.alerts)) { $lines.Add('  ! ' + $a) }
+    foreach ($k in @($Analysis.kernel_compression)) {
+        $lines.Add(('  i [Kernel Compression] {0} (PID {1}) {2:0} MB working set (private {3:0} MB) - Windows kernel memory compression (informational, not a runaway process)' -f $k.name, $k.pid, [double]$k.working_set_mb, [double]$k.private_mb))
+    }
     foreach ($s in @($Analysis.suggestions)) { $lines.Add('  -> ' + $s) }
     if ($Analysis.alerts.Count -eq 0) { $lines.Add('  no issues.') }
     Write-Output ($lines -join "`n")
@@ -1453,7 +1495,10 @@ function Invoke-Clean {
             $scannedFiles = 0
             try { $scannedFiles = [int]$Scan.TotalFiles } catch { $scannedFiles = 0 }
             Write-Output ('Scanned {0} · files {1:N0} · findings {2}' -f (Format-ByteSize $scannedBytes), $scannedFiles, @($Scan.Findings).Count)
-            Write-Output 'No reclaimable candidates (0 B). Nothing was moved. (-Mode Scan shows the full list)'
+            Write-Output 'No reclaimable candidates (0 B). (-Mode Scan shows the full list)'
+            if (-not $Apply) {
+                Write-Output 'DRY-RUN - nothing was moved. Planned size: 0 B (0 items)'
+            }
         }
         return
     }
@@ -2631,10 +2676,17 @@ function Invoke-StatusMode {
     }
     $lines = New-Object 'System.Collections.Generic.List[string]'
     $lines.Add(('=== win-sweep Status [{0}] ===' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')))
-    $lines.Add(('Memory: used {0:0} GB / {1:0} GB ({2:0.0}%) · free {3:0} MB  [{4}]' -f ([double]$snap.used_mb / 1024.0), ([double]$snap.total_mb / 1024.0), [double]$snap.used_percent, [double]$snap.free_mb, $analysis.status))
+    $memLine = ('Memory: used {0:0} GB / {1:0} GB ({2:0.0}%) · free {3:0} MB' -f ([double]$snap.used_mb / 1024.0), ([double]$snap.total_mb / 1024.0), [double]$snap.used_percent, [double]$snap.free_mb)
+    if ($null -ne $snap.commit_mb -and $null -ne $snap.commit_limit_mb -and [double]$snap.commit_limit_mb -gt 0) {
+        $memLine += (' · commit {0:0.0}%' -f (([double]$snap.commit_mb / [double]$snap.commit_limit_mb) * 100.0))
+    }
+    $lines.Add($memLine + ('  [{0}]' -f $analysis.status))
     $topParts = @($snap.top_processes | Select-Object -First 4 | ForEach-Object { '{0} {1:0} MB' -f $_.name, [double]$_.working_set_mb })
     if ($topParts.Count -gt 0) { $lines.Add('  Top processes: ' + ($topParts -join ', ')) }
     foreach ($a in @($analysis.alerts)) { $lines.Add('  ! ' + $a) }
+    foreach ($k in @($analysis.kernel_compression)) {
+        $lines.Add(('  i [Kernel Compression] {0} (PID {1}) {2:0} MB working set (private {3:0} MB) - Windows kernel memory compression (informational, not a runaway process)' -f $k.name, $k.pid, [double]$k.working_set_mb, [double]$k.private_mb))
+    }
     foreach ($s in @($analysis.suggestions)) { $lines.Add('  -> ' + $s) }
     foreach ($d in $disks) {
         $lines.Add(('Disk {0}: free {1:0.0} GB / {2:0.0} GB ({3:0.0}%)' -f $d.drive, [double]$d.free_gb, [double]$d.size_gb, [double]$d.free_percent))
