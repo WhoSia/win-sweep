@@ -3146,11 +3146,13 @@ function Invoke-Hygiene {
 function Get-RepoBaseName {
     param([string]$Name)
     $n = ([string]$Name).Trim().ToLowerInvariant()
-    $suffix = '^[-_ ](main|master|lab|dev|backup|copy|old|new|work|test|beta|alpha|v[0-9]+)$'
-    while ($true) {
-        $m = [regex]::Match($n, $suffix)
-        if ((-not $m.Success) -or ($m.Index -eq 0)) { break }
-        $n = $n.Substring(0, $m.Index)
+    $pattern = '[-_ ](main|master|lab|dev|backup|copy|old|new|work|test|beta|alpha|v[0-9]+)$'
+    $guard = 0
+    while (($guard -lt 8) -and ($n.Length -gt 0)) {
+        $guard++
+        $trimmed = [regex]::Replace($n, $pattern, '')
+        if ($trimmed -eq $n) { break }
+        $n = $trimmed
     }
     return $n
 }
@@ -3186,48 +3188,43 @@ function Invoke-RepoAudit {
             }
             $prot = $false
             foreach ($p in $protList) { if ($d.Name.Trim().ToLowerInvariant() -eq $p.ToLowerInvariant()) { $prot = $true } }
-            $entries.Add([pscustomobject]@{ name = $d.Name; path = $d.FullName; is_git = $isGit; origin = $origin; protected = $prot })
+            $baseName = Get-RepoBaseName -Name ([string]$d.Name)
+            $entries.Add([pscustomobject]@{ name = $d.Name; path = $d.FullName; is_git = $isGit; origin = $origin; protected = $prot; base = $baseName })
         }
     }
-    $nameGroups = @{}
-    $remoteGroups = @{}
+    $rows = [System.Collections.Generic.List[object]]::new()
     foreach ($en in $entries) {
-        $bn = Get-RepoBaseName -Name ([string]$en.name)
-        if (-not $nameGroups.ContainsKey($bn)) { $nameGroups[$bn] = [System.Collections.Generic.List[object]]::new() }
-        $nameGroups[$bn].Add($en)
-        $nr = Get-NormalizedRemote -Url ([string]$en.origin)
-        if (-not [string]::IsNullOrEmpty($nr)) {
-            if (-not $remoteGroups.ContainsKey($nr)) { $remoteGroups[$nr] = [System.Collections.Generic.List[object]]::new() }
-            $remoteGroups[$nr].Add($en)
-        }
+        $rows.Add([pscustomobject]@{
+            name = [string]$en.name; base = [string]$en.base
+            origin_key = (Get-NormalizedRemote -Url ([string]$en.origin)); protected = [bool]$en.protected
+        })
     }
     $groups = [System.Collections.Generic.List[object]]::new()
     $dupNames = @{}
-    foreach ($key in @($nameGroups.Keys | Sort-Object)) {
-        $mem = $nameGroups[$key]
-        if ($mem.Count -ge 2) {
-            $members = @()
-            $protMembers = @()
-            foreach ($m in $mem) {
-                $members += [string]$m.name
-                if ($m.protected) { $protMembers += [string]$m.name }
-                $dupNames[[string]$m.name] = $true
-            }
-            $groups.Add([pscustomobject]@{ kind = 'SIMILAR_NAME'; key = [string]$key; members = $members; protected_members = $protMembers; recommendation = 'REPORT-ONLY: review manually; protected main projects are never touched.' })
+    $nameGroups = @($rows.ToArray() | Group-Object -Property base | Sort-Object -Property Name)
+    foreach ($grp in $nameGroups) {
+        if ([int]$grp.Count -lt 2) { continue }
+        $members = @()
+        $protMembers = @()
+        foreach ($row in @($grp.Group)) {
+            $members += [string]$row.name
+            if ($row.protected) { $protMembers += [string]$row.name }
+            $dupNames[[string]$row.name] = $true
         }
+        $groups.Add([pscustomobject]@{ kind = 'SIMILAR_NAME'; key = [string]$grp.Name; members = $members; protected_members = $protMembers; recommendation = 'REPORT-ONLY: review manually; protected main projects are never touched.' })
     }
-    foreach ($key in @($remoteGroups.Keys | Sort-Object)) {
-        $mem = $remoteGroups[$key]
-        if ($mem.Count -ge 2) {
-            $members = @()
-            $protMembers = @()
-            foreach ($m in $mem) {
-                $members += [string]$m.name
-                if ($m.protected) { $protMembers += [string]$m.name }
-                $dupNames[[string]$m.name] = $true
-            }
-            $groups.Add([pscustomobject]@{ kind = 'SAME_REMOTE'; key = [string]$key; members = $members; protected_members = $protMembers; recommendation = 'REPORT-ONLY: same git origin; keep one working copy and archive the other yourself.' })
+    $originRows = @($rows.ToArray() | Where-Object { -not [string]::IsNullOrEmpty([string]$_.origin_key) })
+    $remoteGroups = @($originRows | Group-Object -Property origin_key | Sort-Object -Property Name)
+    foreach ($grp in $remoteGroups) {
+        if ([int]$grp.Count -lt 2) { continue }
+        $members = @()
+        $protMembers = @()
+        foreach ($row in @($grp.Group)) {
+            $members += [string]$row.name
+            if ($row.protected) { $protMembers += [string]$row.name }
+            $dupNames[[string]$row.name] = $true
         }
+        $groups.Add([pscustomobject]@{ kind = 'SAME_REMOTE'; key = [string]$grp.Name; members = $members; protected_members = $protMembers; recommendation = 'REPORT-ONLY: same git origin; keep one working copy and archive the other yourself.' })
     }
     $result = [pscustomobject]@{
         mode = 'RepoAudit'; read_only = $true; documents_root = $docsFull
