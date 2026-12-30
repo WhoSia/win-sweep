@@ -995,5 +995,638 @@ class CliAndSmokeTests(TempCase):
         self.assertEqual(sum(1 for f in res.findings if f.category == cc.CATEGORY_STALE_TMP), 10)
 
 
+# ---------------------------------------------------------------------------
+# 8. v0.2 guards and monitors (DiagOutputDir bypass · StorageMonitor · MemoryTrend · Orphans · ArchiveVerify · TempDryRun)
+# ---------------------------------------------------------------------------
+
+class DiagBypassTests(TempCase):
+
+    def test_is_diag_bypass_file_rules(self):
+        self.assertTrue(cc.is_diag_bypass_file("DiagOutputDir", 0))
+        self.assertTrue(cc.is_diag_bypass_file("diagoutputdir", 0))
+        self.assertTrue(cc.is_diag_bypass_file("RdClientAutoTrace", 0))
+        self.assertTrue(cc.is_diag_bypass_file("notes", 0))          # extension-less 0-byte file
+        self.assertFalse(cc.is_diag_bypass_file("notes.txt", 0))     # has an extension
+        self.assertFalse(cc.is_diag_bypass_file("data.bin", 10))
+        self.assertFalse(cc.is_diag_bypass_file("", 0))
+        self.assertFalse(cc.is_diag_bypass_file("   ", 0))
+
+    def test_dir_with_bypass_sentinel_is_never_touch(self):
+        d = os.path.join(self.root, "Desktop", "tmp_diag")
+        write_bytes(os.path.join(d, "DiagOutputDir"), b"")
+        write_bytes(os.path.join(d, "junk.bin"), b"x" * 500)
+        age_tree(d, 48)
+        res = scan_roots([self.root])
+        f = find(res.findings, d)
+        self.assertEqual(f.category, cc.CATEGORY_NEVER_TOUCH)
+        self.assertEqual(f.action, cc.ACTION_KEEP)
+        self.assertIn("DIAG_BYPASS_SENTINEL", f.reason)
+        self.assertIn("DiagOutputDir", f.reason)
+
+    def test_extensionless_zero_byte_file_inside_candidate_blocks(self):
+        d = os.path.join(self.root, "Desktop", "tmp_dump")
+        write_bytes(os.path.join(d, "LICENSE"), b"")
+        write_bytes(os.path.join(d, "big.bin"), b"x" * 1000)
+        age_tree(d, 48)
+        res = scan_roots([self.root])
+        self.assertIn("DIAG_BYPASS_SENTINEL", find(res.findings, d).reason)
+
+    def test_zero_byte_file_with_extension_does_not_block(self):
+        d = os.path.join(self.root, "Desktop", "tmp_dump")
+        write_bytes(os.path.join(d, "empty.log"), b"")
+        write_bytes(os.path.join(d, "big.bin"), b"x" * 1000)
+        age_tree(d, 48)
+        res = scan_roots([self.root])
+        f = find(res.findings, d)
+        self.assertEqual(f.category, cc.CATEGORY_STALE_TMP)
+        self.assertEqual(f.action, cc.ACTION_RECYCLE)
+
+    def test_bypass_protects_parent_folder_too(self):
+        d = os.path.join(self.root, "Desktop", "tmp_dump")
+        write_bytes(os.path.join(d, "nested", "DiagOutputDir"), b"")
+        write_bytes(os.path.join(d, "nested", "junk.bin"), b"y" * 200)
+        age_tree(d, 48)
+        res = scan_roots([self.root])
+        f = find(res.findings, d)
+        self.assertEqual(f.category, cc.CATEGORY_NEVER_TOUCH)
+        self.assertIn("DIAG_BYPASS_SENTINEL", f.reason)
+
+    def test_bypass_guard_wins_over_freshness(self):
+        d = os.path.join(self.root, "Desktop", "tmp_dump")
+        write_bytes(os.path.join(d, "DiagOutputDir"), b"")
+        # mtime is now (fresh): the bypass guard must still win over RECENTLY_MODIFIED
+        res = scan_roots([self.root])
+        f = find(res.findings, d)
+        self.assertEqual(f.category, cc.CATEGORY_NEVER_TOUCH)
+        self.assertIn("DIAG_BYPASS_SENTINEL", f.reason)
+
+
+class StorageMonitorTests(TempCase):
+
+    def _target(self, path, limit_gib=2.0, key="t", name="T"):
+        return {"key": key, "name": name, "path": path, "limit_gib": limit_gib, "note": ""}
+
+    def test_measure_tree_safe_counts_files_and_skips_symlink(self):
+        d = os.path.join(self.tmp, "tree")
+        write_bytes(os.path.join(d, "a.bin"), b"x" * 600)
+        write_bytes(os.path.join(d, "sub", "b.bin"), b"y" * 400)
+        os.symlink(os.path.join(d, "a.bin"), os.path.join(d, "link.bin"))
+        m = cc.measure_tree_safe(d)
+        self.assertEqual(m["state"], "OK")
+        self.assertEqual(m["bytes"], 1000)
+        self.assertEqual(m["files"], 2)
+        self.assertEqual(m["skipped_links"], 1)
+        self.assertEqual(m["gib"], round(1000 / cc.GIB, 4))
+        self.assertGreater(m["gib"], 0.0) if 1000 / cc.GIB > 0.00005 else None
+
+    def test_measure_tree_absent_state(self):
+        m = cc.measure_tree_safe(os.path.join(self.tmp, "nope"))
+        self.assertEqual(m["state"], "ABSENT")
+        self.assertEqual(m["bytes"], 0)
+
+    def test_measure_tree_reparse_ancestor_blocked(self):
+        real = os.path.join(self.tmp, "real")
+        os.makedirs(os.path.join(real, "sub"))
+        write_bytes(os.path.join(real, "sub", "f.bin"), b"z" * 10)
+        link = os.path.join(self.tmp, "linkdir")
+        os.symlink(real, link)
+        m = cc.measure_tree_safe(os.path.join(link, "sub"))
+        self.assertEqual(m["state"], "REPARSE_BLOCKED")
+        self.assertEqual(m["skipped_links"], 1)
+        self.assertEqual(m["bytes"], 0)
+
+    def test_size_limit_alert(self):
+        d = os.path.join(self.tmp, "big")
+        write_bytes(os.path.join(d, "f.bin"), b"x" * 2048)
+        r = cc.analyze_storage_monitor([self._target(d, limit_gib=0.000001)])
+        types = [a["type"] for a in r["alerts"]]
+        self.assertIn("SIZE_LIMIT", types)
+        self.assertEqual(r["status"], "WARN")
+
+    def test_rapid_growth_alert_against_previous_sample(self):
+        d = os.path.join(self.tmp, "grow")
+        write_bytes(os.path.join(d, "f.bin"), b"x" * (3 * 1024 * 1024))
+        prev_bytes = 1 * 1024 * 1024
+        prev = {os.path.normcase(os.path.abspath(d)): prev_bytes}
+        r = cc.analyze_storage_monitor([self._target(d)], prev, growth_limit_gib=0.0005)
+        row = r["rows"][0]
+        self.assertIsNotNone(row["growth_gib"])
+        self.assertGreater(row["growth_gib"], 0.001)
+        self.assertIn("RAPID_GROWTH", [a["type"] for a in r["alerts"]])
+        # below threshold -> no alert
+        r2 = cc.analyze_storage_monitor([self._target(d)], prev, growth_limit_gib=10.0)
+        self.assertNotIn("RAPID_GROWTH", [a["type"] for a in r2["alerts"]])
+
+    def test_no_growth_when_previous_state_was_not_ok(self):
+        d = os.path.join(self.tmp, "absent")
+        prev = {os.path.normcase(os.path.abspath(d)): 123}
+        r = cc.analyze_storage_monitor([self._target(d)], prev, growth_limit_gib=0.0001)
+        self.assertEqual(r["rows"][0]["state"], "ABSENT")
+        self.assertIsNone(r["rows"][0]["growth_gib"])
+        self.assertNotIn("RAPID_GROWTH", [a["type"] for a in r["alerts"]])
+
+    def test_previous_storage_bytes_uses_last_ok_record(self):
+        recs = [
+            {"timestamp": "t1", "rows": [{"path": "/x", "bytes": 10, "state": "OK"}]},
+            {"timestamp": "t2", "rows": [{"path": "/x", "bytes": 20, "state": "PARTIAL"}]},
+            {"timestamp": "t3", "rows": [{"path": "/x", "bytes": 30, "state": "OK"}]},
+        ]
+        prev = cc.previous_storage_bytes(recs)
+        self.assertEqual(prev[os.path.normcase("/x")], 30)
+
+    def test_record_storage_sample_prunes_old_records(self):
+        d = os.path.join(self.tmp, "hist")
+        hist = os.path.join(self.tmp, "storage-history.jsonl")
+        now = time.time()
+        old = {"timestamp": "2020-01-01T00:00:00Z", "rows": [], "alerts": []}
+        with open(hist, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(old) + "\n")
+        res = cc.analyze_storage_monitor([self._target(d)], None, now=now)
+        kept = cc.record_storage_sample(hist, res, retention_days=30, now=now)
+        recs = cc.read_jsonl(hist)
+        self.assertEqual(kept, 1)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["timestamp"], res["timestamp"])
+
+    def test_storage_targets_resolves_placeholders(self):
+        env = {"local": "L", "user": "U", "win": "W", "pf86": "PF86", "programdata": "PD"}
+        targets = cc.storage_targets(env, temp_limit_gib=1.5)
+        keys = {t["key"] for t in targets}
+        for k in ("temp", "crash_dumps", "visual_studio_installer", "notion_updater", "spotify_data",
+                  "google_drivefs", "ollama", "wsl", "uv_cache", "pip_cache", "cargo_registry",
+                  "npm_cache", "actions_runner", "lucas_chess_r"):
+            self.assertIn(k, keys)
+        by_key = {t["key"]: t for t in targets}
+        self.assertEqual(by_key["temp"]["path"], "L\\Temp")
+        self.assertEqual(by_key["temp"]["limit_gib"], 1.5)
+        self.assertEqual(by_key["windows_temp"]["limit_gib"], 1.5)
+        self.assertEqual(by_key["visual_studio_installer"]["path"],
+                         "PF86\\Microsoft Visual Studio\\Installer")
+        self.assertEqual(by_key["google_drivefs"]["path"], "L\\Google\\DriveFS")
+        self.assertEqual(by_key["lucas_chess_r"]["path"], "L\\Programs\\LucasChessR")
+
+    def test_render_storage_report_has_header_columns_and_alert(self):
+        d = os.path.join(self.tmp, "r")
+        write_bytes(os.path.join(d, "f.bin"), b"x" * 2048)
+        r = cc.analyze_storage_monitor([self._target(d, limit_gib=0.000001, name="User Temp")])
+        text = cc.render_storage_monitor_report(r)
+        self.assertIn("win-sweep StorageMonitor", text)
+        self.assertIn("read-only", text)
+        self.assertIn("User Temp", text)
+        self.assertIn("SIZE_LIMIT", text)
+        self.assertIn("never deletes", text)
+
+
+class MemoryTrendTests(unittest.TestCase):
+
+    def _sample(self, t, boot, used, groups, procs):
+        return {"time": t, "boot_id": boot, "used_percent": used, "commit_percent": 55.0,
+                "groups": groups, "processes": procs}
+
+    def _g(self, name, count, private, handles, threads, ws=None):
+        return {"name": name, "count": count, "private_gib": private,
+                "working_set_gib": ws if ws is not None else private, "handles": handles, "threads": threads}
+
+    def _p(self, identity, pid, start, name, private, handles=100, threads=10):
+        return {"identity": identity, "pid": pid, "start": start, "name": name,
+                "private_gib": private, "working_set_gib": private, "handles": handles, "threads": threads}
+
+    def test_group_trend_columns(self):
+        s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0,
+                          [self._g("brave", 25, 6.8, 1000, 100)], [])
+        s2 = self._sample("2026-12-30T11:00:00Z", "B1", 72.0,
+                          [self._g("brave", 26, 13.5, 1100, 110)], [])
+        a = cc.analyze_memory_trend([s1, s2])
+        self.assertEqual(a["sample_count"], 2)
+        g = a["groups"][0]
+        self.assertEqual(g["name"], "brave")
+        self.assertEqual(g["samples"], 2)
+        self.assertAlmostEqual(g["first_gib"], 6.8, places=4)
+        self.assertAlmostEqual(g["last_gib"], 13.5, places=4)
+        self.assertAlmostEqual(g["delta_gib"], 6.7, places=4)
+        self.assertAlmostEqual(g["min_gib"], 6.8, places=4)
+        self.assertAlmostEqual(g["max_gib"], 13.5, places=4)
+        self.assertEqual((g["first_count"], g["last_count"]), (25, 26))
+
+    def test_boot_session_filtering(self):
+        s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0, [self._g("brave", 25, 6.0, 10, 10)], [])
+        s2 = self._sample("2026-12-30T11:00:00Z", "B1", 71.0, [self._g("brave", 25, 7.0, 10, 10)], [])
+        s3 = self._sample("2026-12-31T01:00:00Z", "B2", 50.0, [self._g("brave", 5, 1.0, 10, 10)], [])
+        a = cc.analyze_memory_trend([s1, s2, s3])
+        self.assertEqual(a["boot_id"], "B2")           # latest boot session
+        self.assertEqual(a["sample_count"], 1)
+        self.assertEqual(a["discarded_other_boot_samples"], 2)
+        a1 = cc.analyze_memory_trend([s1, s2, s3], boot_id="B1")
+        self.assertEqual(a1["sample_count"], 2)
+        self.assertEqual(a1["groups"][0]["delta_gib"], 1.0)
+
+    def test_pid_reuse_creates_separate_identities(self):
+        s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0, [], [self._p("42|t1", 42, "t1", "brave", 1.0)])
+        s2 = self._sample("2026-12-30T10:05:00Z", "B1", 70.0, [], [self._p("42|t2", 42, "t2", "brave", 0.2)])
+        s3 = self._sample("2026-12-30T10:10:00Z", "B1", 70.0, [], [self._p("42|t2", 42, "t2", "brave", 0.9)])
+        a = cc.analyze_memory_trend([s1, s2, s3])
+        ids = [p["identity"] for p in a["processes"]]
+        self.assertEqual(ids, ["42|t2"])               # reused pid with a single sample is dropped
+        p = a["processes"][0]
+        self.assertEqual(p["samples"], 2)
+        self.assertAlmostEqual(p["delta_gib"], 0.7, places=4)
+        self.assertEqual(p["pid"], 42)
+
+    def test_handle_growth_alert(self):
+        s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0,
+                          [self._g("explorer", 1, 1.0, 1000, 100)], [])
+        s2 = self._sample("2026-12-30T11:00:00Z", "B1", 70.0,
+                          [self._g("explorer", 1, 1.0, 3000, 100)], [])
+        a = cc.analyze_memory_trend([s1, s2])
+        alerts = [x for x in a["alerts"] if x["type"] == "HANDLE_GROWTH"]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("+2000 handles", alerts[0]["message"])
+
+    def test_thread_growth_alert(self):
+        s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0,
+                          [self._g("brave", 25, 1.0, 100, 100)], [])
+        s2 = self._sample("2026-12-30T11:00:00Z", "B1", 70.0,
+                          [self._g("brave", 25, 1.0, 100, 400)], [])
+        a = cc.analyze_memory_trend([s1, s2])
+        self.assertIn("THREAD_GROWTH", [x["type"] for x in a["alerts"]])
+
+    def test_high_memory_cause_report(self):
+        s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0,
+                          [self._g("brave", 25, 6.0, 10, 10)], [])
+        s2 = self._sample("2026-12-30T10:05:00Z", "B1", 84.0,
+                          [self._g("brave", 26, 13.5, 10, 10), self._g("codex", 3, 0.4, 10, 10)], [])
+        a = cc.analyze_memory_trend([s1, s2])
+        hm = a["high_memory"]
+        self.assertEqual(hm["threshold_percent"], 80.0)
+        self.assertEqual(hm["count"], 1)
+        self.assertAlmostEqual(hm["percent_of_samples"], 50.0, places=2)
+        self.assertAlmostEqual(hm["peak_used_percent"], 84.0, places=2)
+        self.assertEqual(hm["peak_top_groups"][0]["name"], "brave")
+        self.assertTrue(any("Mem Reduct" in n for n in a["notes"]))
+
+    def test_min_samples_filter(self):
+        s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0,
+                          [self._g("brave", 25, 6.0, 10, 10), self._g("codex", 2, 0.4, 10, 10)], [])
+        a = cc.analyze_memory_trend([s1])
+        self.assertEqual(a["groups"], [])
+        self.assertEqual(a["sample_count"], 1)
+
+    def test_render_report_header_and_delta_column(self):
+        s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0,
+                          [self._g("brave", 25, 6.8, 10, 10)], [])
+        s2 = self._sample("2026-12-30T11:00:00Z", "B1", 72.0,
+                          [self._g("brave", 26, 13.5, 10, 10)], [])
+        text = cc.render_memory_trend_report(cc.analyze_memory_trend([s1, s2]))
+        self.assertIn("win-sweep MemoryTrend", text)
+        self.assertIn("FirstGiB", text)
+        self.assertIn("DeltaGiB", text)
+        self.assertIn("FirstCount", text)
+        self.assertIn("Read-only", text)
+
+    def test_append_memory_sample_retention_14_days(self):
+        path = os.path.join(tempfile.mkdtemp(prefix="win_sweep_mt_"), "samples.jsonl")
+        try:
+            now = time.time()
+            old = self._sample("2020-01-01T00:00:00Z", "B0", 50.0, [], [])
+            new = self._sample("2026-12-30T10:00:00Z", "B1", 70.0, [], [])
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(old) + "\n")
+            kept = cc.append_memory_sample(path, new, retention_days=14,
+                                           now=cc._parse_iso("2026-12-30T10:05:00Z"))
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(cc.read_jsonl(path)[0]["boot_id"], "B1")
+            self.assertGreater(now, 0)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+    def test_cli_memory_trend_json(self):
+        path = os.path.join(self.tmp_dir(), "samples.jsonl")
+        try:
+            s1 = self._sample("2026-12-30T10:00:00Z", "B1", 70.0,
+                              [self._g("brave", 25, 6.8, 10, 10)], [])
+            s2 = self._sample("2026-12-30T11:00:00Z", "B1", 72.0,
+                              [self._g("brave", 26, 13.5, 10, 10)], [])
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(s1) + "\n" + json.dumps(s2) + "\n")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cc.main(["memory-trend", "--samples", path, "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["groups"][0]["name"], "brave")
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+    def tmp_dir(self) -> str:
+        d = tempfile.mkdtemp(prefix="win_sweep_mt_")
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+
+class OrphanTests(unittest.TestCase):
+
+    def test_orphan_when_parent_missing(self):
+        procs = [
+            {"pid": 1, "ppid": 0, "name": "System"},
+            {"pid": 100, "ppid": 1, "name": "explorer"},
+            {"pid": 500, "ppid": 999, "name": "child"},
+        ]
+        r = cc.find_orphan_processes(procs)
+        self.assertEqual(r["processes_scanned"], 3)
+        self.assertEqual(len(r["orphans"]), 1)
+        self.assertEqual(r["orphans"][0]["pid"], 500)
+        self.assertEqual(r["orphans"][0]["priority"], "NORMAL")
+
+    def test_no_orphan_when_parent_alive(self):
+        procs = [
+            {"pid": 1, "ppid": 0, "name": "System"},
+            {"pid": 100, "ppid": 1, "name": "explorer"},
+            {"pid": 200, "ppid": 100, "name": "codex"},
+        ]
+        r = cc.find_orphan_processes(procs)
+        self.assertEqual(r["orphans"], [])
+
+    def test_stockfish_flagged_high(self):
+        procs = [
+            {"pid": 100, "ppid": 1, "name": "explorer"},
+            {"pid": 300, "ppid": 555, "name": "stockfish-windows-x86-64-universal.exe",
+             "private_bytes": 10 * 1024 * 1024},
+            {"pid": 301, "ppid": 556, "name": "STOCKFISH 17"},
+        ]
+        r = cc.find_orphan_processes(procs)
+        self.assertEqual(len(r["stockfish_flagged"]), 2)
+        self.assertEqual(r["orphans"][0]["priority"], "HIGH")
+        self.assertTrue(r["report_only"])
+
+    def test_ppid_zero_and_self_parent_ignored(self):
+        procs = [
+            {"pid": 4, "ppid": 0, "name": "System"},
+            {"pid": 7, "ppid": 7, "name": "weird"},
+        ]
+        r = cc.find_orphan_processes(procs)
+        self.assertEqual(r["orphans"], [])
+
+    def test_render_report_says_report_only(self):
+        procs = [{"pid": 300, "ppid": 555, "name": "stockfish.exe"}]
+        text = cc.render_orphan_report(cc.find_orphan_processes(procs))
+        self.assertIn("win-sweep Orphans", text)
+        self.assertIn("report only", text.lower())
+        self.assertIn("never kills", text)
+        self.assertIn("HIGH", text)
+
+    def test_cli_orphans_json(self):
+        d = tempfile.mkdtemp(prefix="win_sweep_orp_")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "procs.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"pid": 9, "ppid": 8, "name": "stockfish.exe"}], fh)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["orphans", "--file", path, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(len(data["stockfish_flagged"]), 1)
+
+
+class ArchiveVerifyTests(TempCase):
+
+    def _make_bundle(self, kind: str = "zip") -> str:
+        import hashlib
+        import tarfile
+        import zipfile
+        bundle = os.path.join(self.tmp, f"bundle-{kind}")
+        src = os.path.join(self.tmp, f"src-{kind}")
+        os.makedirs(bundle, exist_ok=True)
+        files = {"a/one.txt": b"alpha", "two.txt": b"bravo"}
+        for rel, data in files.items():
+            write_bytes(os.path.join(src, rel.replace("/", os.sep)), data)
+        if kind == "zip":
+            arc_name = "Retired_Workspace_test.zip"
+            arc_path = os.path.join(bundle, arc_name)
+            with zipfile.ZipFile(arc_path, "w") as zf:
+                for rel in files:
+                    zf.write(os.path.join(src, rel.replace("/", os.sep)), rel)
+        else:
+            arc_name = "Retired_Workspace_test.tar.gz"
+            arc_path = os.path.join(bundle, arc_name)
+            with tarfile.open(arc_path, "w:gz") as tf:
+                for rel in files:
+                    tf.add(os.path.join(src, rel.replace("/", os.sep)), arcname=rel)
+        rows = ["RelativePath,Kind,Bytes,SHA256"]
+        for rel, data in files.items():
+            rows.append(f"{rel},File,{len(data)},{hashlib.sha256(data).hexdigest().upper()}")
+        write_bytes(os.path.join(bundle, "FileManifest-SHA256.csv"), ("\n".join(rows) + "\n").encode())
+        write_bytes(os.path.join(bundle, "SHA256.txt"),
+                    f"{cc._sha256_file(arc_path)}  {arc_name}\n".encode())
+        write_bytes(os.path.join(bundle, "ArchivedPaths.txt"), b"a\ntwo.txt\n")
+        write_bytes(os.path.join(bundle, "README.txt"), b"test bundle\n")
+        return bundle
+
+    def test_valid_zip_bundle_passes(self):
+        b = self._make_bundle("zip")
+        r = cc.verify_archive_bundle(b)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["summary"], "ARCHIVE_VERIFY: PASS")
+        self.assertEqual(r["files_verified"], 2)
+        self.assertTrue(all(c["status"] != "FAIL" for c in r["checks"]))
+
+    def test_tampered_archive_hash_fails(self):
+        b = self._make_bundle("zip")
+        # append a byte to the zip -> its sha256 no longer matches SHA256.txt
+        with open(os.path.join(b, "Retired_Workspace_test.zip"), "ab") as fh:
+            fh.write(b"\x00")
+        r = cc.verify_archive_bundle(b)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["summary"], "ARCHIVE_VERIFY: FAIL")
+        names = [c["name"] for c in r["checks"] if c["status"] == "FAIL"]
+        self.assertTrue(any(n.startswith("ARCHIVE_SHA256") for n in names))
+
+    def test_malformed_sha256_txt_fails(self):
+        b = self._make_bundle("zip")
+        with open(os.path.join(b, "SHA256.txt"), "a", encoding="utf-8") as fh:
+            fh.write("tampered\n")
+        r = cc.verify_archive_bundle(b)
+        self.assertFalse(r["ok"])
+        names = [c["name"] for c in r["checks"] if c["status"] == "FAIL"]
+        self.assertIn("SHA256_TXT_FORMAT", names)
+
+    def test_manifest_sha_mismatch_fails(self):
+        b = self._make_bundle("zip")
+        mf = os.path.join(b, "FileManifest-SHA256.csv")
+        with open(mf, encoding="utf-8") as fh:
+            text = fh.read()
+        lines = text.splitlines()
+        lines[1] = lines[1].rsplit(",", 1)[0] + ",0000" + "0" * 60
+        write_bytes(mf, ("\n".join(lines) + "\n").encode())
+        r = cc.verify_archive_bundle(b)
+        self.assertFalse(r["ok"])
+        names = [c["name"] for c in r["checks"] if c["status"] == "FAIL"]
+        self.assertTrue(any(n.startswith("SHA256_ROUNDTRIP") for n in names))
+
+    def test_missing_member_fails(self):
+        b = self._make_bundle("zip")
+        mf = os.path.join(b, "FileManifest-SHA256.csv")
+        with open(mf, "a", encoding="utf-8") as fh:
+            fh.write("a/missing.txt,File,3,0000000000000000000000000000000000000000000000000000000000000000\n")
+        r = cc.verify_archive_bundle(b)
+        self.assertFalse(r["ok"])
+        names = [c["name"] for c in r["checks"] if c["status"] == "FAIL"]
+        self.assertTrue(any(n.startswith("MANIFEST_FILES") for n in names))
+
+    def test_drive_copy_mismatch_fails(self):
+        b = self._make_bundle("zip")
+        drive = os.path.join(self.tmp, "drive-bad")
+        shutil.copytree(b, drive)
+        write_bytes(os.path.join(drive, "README.txt"), b"different\n")
+        r = cc.verify_archive_bundle(b, drive)
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["drive_ok"])
+        self.assertIn("DRIVE_COPY", [c["name"] for c in r["checks"] if c["status"] == "FAIL"])
+
+    def test_drive_copy_identical_passes(self):
+        b = self._make_bundle("zip")
+        drive = os.path.join(self.tmp, "drive-ok")
+        shutil.copytree(b, drive)
+        r = cc.verify_archive_bundle(b, drive)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["drive_ok"])
+
+    def test_tar_gz_bundle_passes(self):
+        b = self._make_bundle("tgz")
+        r = cc.verify_archive_bundle(b)
+        self.assertTrue(r["ok"], [c for c in r["checks"] if c["status"] == "FAIL"])
+        self.assertEqual(r["files_verified"], 2)
+
+    def test_read_only_no_mtime_change(self):
+        b = self._make_bundle("zip")
+        before = {n: os.stat(os.path.join(b, n)).st_mtime_ns for n in os.listdir(b)}
+        cc.verify_archive_bundle(b)
+        after = {n: os.stat(os.path.join(b, n)).st_mtime_ns for n in os.listdir(b)}
+        self.assertEqual(before, after)
+
+    def test_render_report_pass_lines(self):
+        b = self._make_bundle("zip")
+        text = cc.render_archive_verify_report(cc.verify_archive_bundle(b))
+        self.assertIn("[PASS] ARCHIVE_PRESENT", text)
+        self.assertIn("ARCHIVE_VERIFY: PASS", text)
+        self.assertIn("read-only", text)
+
+    def test_cli_archive_verify_exit_code(self):
+        b = self._make_bundle("zip")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["archive-verify", "--bundle", b, "--json"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["ok"])
+        write_bytes(os.path.join(b, "SHA256.txt"), b"garbage\n")
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cc.main(["archive-verify", "--bundle", b, "--json"])
+        self.assertEqual(rc2, 2)
+
+
+class TempDryRunTests(TempCase):
+
+    def _touch(self, path: str, age_hours: float) -> None:
+        age_tree(path, age_hours)
+
+    def test_old_dir_candidate(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "old_dir", "x.bin"), b"x" * 300)
+        self._touch(os.path.join(d, "old_dir"), 72)
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24)
+        items = {i["name"]: i for i in r["items"]}
+        self.assertEqual(items["old_dir"]["class"], "CANDIDATE")
+        self.assertEqual(r["candidate_count"], 1)
+        self.assertEqual(r["candidate_bytes"], 300)
+
+    def test_recent_skipped(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "fresh_dir", "x.bin"), b"x" * 10)
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24)
+        self.assertEqual(r["items"][0]["class"], "RECENT")
+        self.assertEqual(r["candidate_count"], 0)
+
+    def test_diag_bypass_protected(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "DiagOutputDir", "RdClientAutoTrace"), b"")
+        write_bytes(os.path.join(d, "plain_bypass_file"), b"")
+        self._touch(os.path.join(d, "DiagOutputDir"), 100)
+        self._touch(os.path.join(d, "plain_bypass_file"), 100)
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24)
+        by = {i["name"]: i for i in r["items"]}
+        self.assertEqual(by["DiagOutputDir"]["class"], "PROTECTED_DIAG_BYPASS")
+        self.assertEqual(by["plain_bypass_file"]["class"], "PROTECTED_DIAG_BYPASS")
+        self.assertEqual(r["protected_count"], 2)
+
+    def test_sensitive_inside_protected(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "old_dir", ".env"), b"SECRET=1")
+        self._touch(os.path.join(d, "old_dir"), 72)
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24)
+        by = {i["name"]: i for i in r["items"]}
+        self.assertEqual(by["old_dir"]["class"], "PROTECTED_SENSITIVE")
+
+    def test_hold_marker_protected(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "old_dir", ".win_sweep_hold"), b"")
+        self._touch(os.path.join(d, "old_dir"), 72)
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24)
+        self.assertEqual(r["items"][0]["class"], "PROTECTED_HOLD")
+
+    def test_symlink_skipped(self):
+        d = os.path.join(self.tmp, "troot")
+        os.makedirs(d, exist_ok=True)
+        target = os.path.join(self.tmp, "outside.txt")
+        write_bytes(target, b"x")
+        os.symlink(target, os.path.join(d, "link.txt"))
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24)
+        self.assertEqual(r["items"][0]["class"], "REPARSE_SKIPPED")
+
+    def test_vs_installer_extract_flag(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "g1s4lmv2.xzu", "setup.exe"), b"x" * 20)
+        write_bytes(os.path.join(d, "g1s4lmv2.xzu", "pkg.msi"), b"y" * 20)
+        self._touch(os.path.join(d, "g1s4lmv2.xzu"), 72)
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24)
+        self.assertTrue(r["items"][0]["vs_installer_extract"])
+        self.assertEqual(r["items"][0]["class"], "CANDIDATE")
+
+    def test_fresh_lock_active_lock(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "old_dir", "worker.pid"), b"123")
+        write_bytes(os.path.join(d, "old_dir", "x.bin"), b"x" * 10)
+        self._touch(os.path.join(d, "old_dir"), 72)
+        now = time.time()
+        os.utime(os.path.join(d, "old_dir", "worker.pid"), (now, now))   # fresh lock only
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24, now=now + 1)
+        by = {i["name"]: i for i in r["items"]}
+        self.assertEqual(by["old_dir"]["class"], "ACTIVE_LOCK")
+
+    def test_nothing_deleted_and_render_has_dry_run(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "old_dir", "x.bin"), b"x" * 10)
+        self._touch(os.path.join(d, "old_dir"), 72)
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24)
+        text = cc.render_temp_dryrun_report(r)
+        self.assertIn("DRY-RUN - nothing will be deleted", text)
+        self.assertIn("[CANDIDATE", text)
+        self.assertTrue(os.path.isdir(os.path.join(d, "old_dir")))
+        self.assertTrue(os.path.isfile(os.path.join(d, "old_dir", "x.bin")))
+        self.assertTrue(r["read_only"])
+
+    def test_cli_temp_dryrun_json(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "old_dir", "x.bin"), b"x" * 10)
+        self._touch(os.path.join(d, "old_dir"), 72)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["temp-dryrun", "--temp-root", d, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["candidate_count"], 1)
+
+
+
 if __name__ == "__main__":
     unittest.main()

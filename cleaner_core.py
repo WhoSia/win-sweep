@@ -119,6 +119,12 @@ SENSITIVE_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa")
 # Manual hold sentinel: the folder holding this file (or any ancestor) is never touched
 HOLD_NAMES = {".win_sweep_hold"}
 
+# DiagOutputDir bypass sentinels (v0.2): an extension-less 0-byte file (for example
+# `DiagOutputDir` or `RdClientAutoTrace`) is how Windows diagnostic trace folders
+# are turned into harmless empty files. They are tiny, deliberate user files and
+# are protected with NEVER_TOUCH, as is any folder that contains one.
+DIAG_BYPASS_NAMES = {"diagoutputdir", "rdclientautotrace"}
+
 # Project manifests (used to tell whether a candidate folder is a project)
 MANIFEST_NAMES = {
     "package.json", "pyproject.toml", "cargo.toml", "pom.xml", "build.gradle",
@@ -167,6 +173,7 @@ class DirNode:
     has_git_below: bool = False    # .git exists in this folder or anywhere below it
     manifests: set[str] = field(default_factory=set)  # manifests among the direct files
     manifest_any: bool = False     # a manifest exists somewhere in the subtree
+    diag_bypass: str = ""          # DiagOutputDir bypass sentinel file name found inside
     children: list[str] = field(default_factory=list)
 
 
@@ -241,6 +248,17 @@ def is_lock_like(name_lower: str) -> bool:
 
 def is_temp_name(name: str) -> bool:
     return bool(TEMP_DIR_RE.match(name))
+
+
+def is_diag_bypass_file(name: str, size: int) -> bool:
+    """DiagOutputDir bypass sentinel: a known name or any extension-less 0-byte file."""
+    if not name or not name.strip():
+        return False
+    if name.lower() in DIAG_BYPASS_NAMES:
+        return True
+    if size == 0 and "." not in name:
+        return True
+    return False
 
 
 def is_protected_path(path: str) -> Optional[str]:
@@ -404,6 +422,8 @@ def _consume_file(node: DirNode, path: str, st: os.stat_result, name: str,
         node.sensitive = name
     if nl in HOLD_NAMES:
         node.hold = True
+    if is_diag_bypass_file(name, st.st_size) and not node.diag_bypass:
+        node.diag_bypass = name
     if is_lock_like(nl) and (now - st.st_mtime) < lock_fresh_s and st.st_mtime > node.active_lock_mtime:
         node.active_lock = name
         node.active_lock_mtime = st.st_mtime
@@ -478,6 +498,8 @@ def _walk_root(root: str, nodes: dict[str, DirNode], errors: list[str],
                     node.newest_mtime = cn.newest_mtime
                 if not node.sensitive and cn.sensitive:
                     node.sensitive = cn.sensitive
+                if not node.diag_bypass and cn.diag_bypass:
+                    node.diag_bypass = cn.diag_bypass
                 if cn.hold:
                     node.hold = True
                 if not node.has_git_below and cn.has_git_below:
@@ -662,6 +684,12 @@ def classify_candidate(path: str, hint: str, nodes: dict[str, DirNode], roots: l
     if node.sensitive:
         return _make_finding(path, CATEGORY_NEVER_TOUCH, ACTION_KEEP,
                              f"PROTECTED_CONTENT_INSIDE: {node.sensitive}", node, now)
+
+    # 4b) DiagOutputDir bypass sentinel (extension-less 0-byte file) -> never
+    if node.diag_bypass:
+        return _make_finding(path, CATEGORY_NEVER_TOUCH, ACTION_KEEP,
+                             f"DIAG_BYPASS_SENTINEL: {node.diag_bypass} (extension-less 0-byte file protects a diagnostic folder)",
+                             node, now)
 
     # 5) manual hold sentinel
     if node.hold:
@@ -1111,6 +1139,916 @@ def render_memory_report(analysis: dict) -> str:
         lines.append(f"  -> {s}")
     if not analysis["alerts"]:
         lines.append("  no issues.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 8b. v0.2 monitors (StorageMonitor v2.1 · MemoryMonitor v1.2 · ArchiveVerify · TempDryRun)
+# ---------------------------------------------------------------------------
+# All of these are READ-ONLY diagnostics. None of them deletes, moves, kills or
+# registers anything. The PowerShell script mirrors the same rules.
+
+GIB = 1024.0 * 1024.0 * 1024.0
+
+DEFAULT_TEMP_LIMIT_GIB = 2.0
+DEFAULT_GROWTH_LIMIT_GIB = 0.5
+DEFAULT_STORAGE_RETENTION_DAYS = 30
+DEFAULT_MEMORY_RETENTION_DAYS = 14
+DEFAULT_LOW_DISK_FREE_GIB = 100.0
+DEFAULT_HIGH_MEMORY_PERCENT = 80.0
+DEFAULT_HANDLE_GROWTH_PER_HOUR = 1000.0
+DEFAULT_THREAD_GROWTH_PER_HOUR = 100.0
+
+# StorageMonitor v2.1 targets (StorageMonitor v2.0/v2.1 policy + 노트북 클리너.md categories).
+# `template` placeholders: {local}=LOCALAPPDATA, {user}=USERPROFILE, {win}=SystemRoot,
+# {pf86}=ProgramFiles(x86), {programdata}=ProgramData.
+STORAGE_TARGET_SPECS: tuple[dict, ...] = (
+    {"key": "temp", "name": "User Temp", "template": "{local}\\Temp", "limit_gib": 2.0,
+     "note": "user temp root (2 GiB threshold)"},
+    {"key": "windows_temp", "name": "Windows Temp", "template": "{win}\\Temp", "limit_gib": 2.0,
+     "note": "Windows temp root"},
+    {"key": "crash_dumps", "name": "CrashDumps", "template": "{local}\\CrashDumps", "limit_gib": 0.5,
+     "note": "system crash dumps"},
+    {"key": "wer", "name": "WER Reports", "template": "{local}\\Microsoft\\Windows\\WER", "limit_gib": 0.5,
+     "note": "Windows Error Reporting queue"},
+    {"key": "visual_studio_installer", "name": "Visual Studio Installer", "template": "{pf86}\\Microsoft Visual Studio\\Installer", "limit_gib": 3.0,
+     "note": "installer + download cache"},
+    {"key": "notion_updater", "name": "notion-updater", "template": "{local}\\notion-updater", "limit_gib": 2.0,
+     "note": "pending .msix installers pile up here"},
+    {"key": "spotify_data", "name": "Spotify Data", "template": "{local}\\Spotify\\Data", "limit_gib": 2.0,
+     "note": "Spotify cache/storage"},
+    {"key": "google_drivefs", "name": "Google DriveFS", "template": "{local}\\Google\\DriveFS", "limit_gib": 20.0,
+     "note": "NEVER delete - cache may hold files not yet uploaded"},
+    {"key": "ollama", "name": "Ollama", "template": "{user}\\.ollama", "limit_gib": 20.0,
+     "note": "model store (models blobs)"},
+    {"key": "wsl", "name": "WSL vhdx", "template": "{local}\\wsl", "limit_gib": 30.0,
+     "note": "ext4.vhdx virtual disks"},
+    {"key": "uv_cache", "name": "uv Cache", "template": "{local}\\uv\\cache", "limit_gib": 2.0,
+     "note": "uv package cache"},
+    {"key": "pip_cache", "name": "pip Cache", "template": "{local}\\pip\\Cache", "limit_gib": 2.0,
+     "note": "pip wheel cache"},
+    {"key": "cargo_registry", "name": "Cargo Registry", "template": "{user}\\.cargo\\registry", "limit_gib": 5.0,
+     "note": "crates.io registry cache"},
+    {"key": "npm_cache", "name": "npm Cache", "template": "{local}\\npm-cache", "limit_gib": 2.0,
+     "note": "npm cache"},
+    {"key": "actions_runner", "name": "actions-runner", "template": "{user}\\actions-runner", "limit_gib": 5.0,
+     "note": "self-hosted runner work dirs"},
+    {"key": "lucas_chess_r", "name": "LucasChessR", "template": "{local}\\Programs\\LucasChessR", "limit_gib": 1.0,
+     "note": "chess GUI (book db + engines)"},
+    {"key": "brave_cache", "name": "Brave Cache", "template": "{local}\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Cache", "limit_gib": 5.0,
+     "note": "Brave HTTP cache"},
+    {"key": "codex_runtimes", "name": "Codex Runtimes", "template": "{user}\\.cache\\codex-runtimes", "limit_gib": 3.0,
+     "note": "Codex runtime cache"},
+    {"key": "puccinialin", "name": "puccinialin", "template": "{local}\\puccinialin", "limit_gib": 2.0,
+     "note": "Rust build cache"},
+    {"key": "codex_projects", "name": "Codex Projects", "template": "{user}\\.codex\\.chatgpt-projects", "limit_gib": 15.0,
+     "note": "Codex project workspaces (research data - review only)"},
+)
+
+
+def storage_targets(env: Optional[dict] = None, *, temp_limit_gib: float = DEFAULT_TEMP_LIMIT_GIB) -> list[dict]:
+    """Resolve the StorageMonitor target list. `env` maps placeholder names to paths."""
+    e = {
+        "local": os.environ.get("LOCALAPPDATA", ""),
+        "user": os.environ.get("USERPROFILE", os.path.expanduser("~")),
+        "win": os.environ.get("SystemRoot", ""),
+        "pf86": os.environ.get("ProgramFiles(x86)", ""),
+        "programdata": os.environ.get("ProgramData", ""),
+    }
+    if env:
+        e.update(env)
+    out: list[dict] = []
+    for spec in STORAGE_TARGET_SPECS:
+        try:
+            path = spec["template"].format(**e)
+        except KeyError:
+            continue
+        if not path or path.startswith("\\"):
+            continue
+        limit = float(spec["limit_gib"])
+        if spec["key"] in ("temp", "windows_temp"):
+            limit = float(temp_limit_gib)
+        item = dict(spec)
+        item["path"] = path
+        item["limit_gib"] = limit
+        out.append(item)
+    return out
+
+
+def _path_is_reparse(path: str) -> bool:
+    try:
+        if os.path.islink(path):
+            return True
+        isjunc = getattr(os.path, "isjunction", None)
+        if isjunc is not None and isjunc(path):
+            return True
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse = getattr(__import__("stat"), "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if attrs & reparse:
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def measure_tree_safe(path: str) -> dict:
+    """Reparse-point-safe folder measurement (same rules as StorageMonitor v2.1).
+
+    Any symlink / junction / reparse point in an ancestor -> REPARSE_BLOCKED.
+    Links inside the tree are skipped and counted in skipped_links.
+    """
+    path = os.path.abspath(path)
+    result = {
+        "path": path, "bytes": 0, "gib": 0.0, "files": 0, "dirs": 0,
+        "errors": 0, "skipped_links": 0, "state": "OK",
+    }
+    # ancestor reparse check (walk up to the filesystem root)
+    cur = path
+    while True:
+        if os.path.exists(cur) and _path_is_reparse(cur):
+            result["state"] = "REPARSE_BLOCKED"
+            result["skipped_links"] = 1
+            return result
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    if not os.path.lexists(path):
+        result["state"] = "ABSENT"
+        return result
+    if not os.path.isdir(path):
+        result["state"] = "INACCESSIBLE"
+        result["errors"] = 1
+        return result
+
+    stack = [path]
+    errors = 0
+    skipped = 0
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            errors += 1
+            continue
+        result["dirs"] += 1
+        for entry in entries:
+            try:
+                if _is_reparse_or_link(entry):
+                    skipped += 1
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                else:
+                    st = entry.stat(follow_symlinks=False)
+                    result["bytes"] += st.st_size
+                    result["files"] += 1
+            except OSError:
+                errors += 1
+    result["errors"] = errors
+    result["skipped_links"] = skipped
+    if errors > 0:
+        result["state"] = "PARTIAL"
+    result["gib"] = round(result["bytes"] / GIB, 4)
+    return result
+
+
+def analyze_storage_monitor(
+    targets: list[dict],
+    previous: Optional[dict[str, int]] = None,
+    *,
+    growth_limit_gib: float = DEFAULT_GROWTH_LIMIT_GIB,
+    free_disk_gib: Optional[float] = None,
+    low_disk_free_gib: float = DEFAULT_LOW_DISK_FREE_GIB,
+    now: Optional[float] = None,
+) -> dict:
+    """One StorageMonitor v2.1 pass: measure every target, compare with the previous OK
+    sample, and emit SIZE_LIMIT / RAPID_GROWTH / LOW_DISK / REPARSE_BLOCKED / SCAN_PARTIAL alerts."""
+    ts = _dt.datetime.fromtimestamp(time.time() if now is None else now,
+                                    _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    prev = previous or {}
+    rows: list[dict] = []
+    alerts: list[dict] = []
+    seen: set[str] = set()
+    for tgt in targets:
+        path = os.path.abspath(tgt["path"])
+        if os.path.normcase(path) in seen:
+            continue
+        seen.add(os.path.normcase(path))
+        m = measure_tree_safe(path)
+        growth_raw: Optional[float] = None
+        growth: Optional[float] = None
+        if m["state"] == "OK" and os.path.normcase(path) in prev:
+            growth_raw = (m["bytes"] - int(prev[os.path.normcase(path)])) / GIB
+            growth = round(growth_raw, 4)
+        limit = float(tgt.get("limit_gib", 0.0) or 0.0)
+        row = {
+            "key": tgt.get("key", ""), "name": tgt.get("name", os.path.basename(path)),
+            "path": path, "bytes": m["bytes"], "gib": m["gib"], "files": m["files"],
+            "dirs": m["dirs"], "errors": m["errors"], "skipped_links": m["skipped_links"],
+            "state": m["state"], "growth_gib": growth, "limit_gib": limit,
+            "note": tgt.get("note", ""),
+        }
+        rows.append(row)
+        if m["state"] == "REPARSE_BLOCKED":
+            alerts.append({"severity": "WARNING", "name": row["name"], "type": "REPARSE_BLOCKED",
+                           "message": f"reparse point blocked: {path}"})
+        if m["state"] == "PARTIAL":
+            alerts.append({"severity": "INFO", "name": row["name"], "type": "SCAN_PARTIAL",
+                           "message": f"access errors: {m['errors']}"})
+        if limit > 0 and m["bytes"] >= limit * GIB:
+            alerts.append({"severity": "WARNING", "name": row["name"], "type": "SIZE_LIMIT",
+                           "message": f"{m['gib']:.3f} GiB >= {limit:g} GiB"})
+        if growth_raw is not None and growth_raw >= growth_limit_gib:
+            alerts.append({"severity": "WARNING", "name": row["name"], "type": "RAPID_GROWTH",
+                           "message": f"increased by {growth_raw:+.4f} GiB since the previous sample"})
+    if free_disk_gib is not None and free_disk_gib < low_disk_free_gib:
+        alerts.append({"severity": "WARNING", "name": "C:", "type": "LOW_DISK",
+                       "message": f"free disk {free_disk_gib:.1f} GiB < {low_disk_free_gib:g} GiB"})
+    return {
+        "timestamp": ts,
+        "rows": rows,
+        "alerts": alerts,
+        "total_gib": round(sum(r["gib"] for r in rows), 3),
+        "free_disk_gib": free_disk_gib,
+        "status": "WARN" if alerts else "OK",
+        "read_only": True,
+    }
+
+
+def render_storage_monitor_report(result: dict) -> str:
+    lines: list[str] = []
+    lines.append(f"=== win-sweep StorageMonitor [{result['status']}] {result['timestamp']} ===  (read-only)")
+    free = result.get("free_disk_gib")
+    free_txt = f" · free disk {free:.1f} GiB" if free is not None else ""
+    lines.append(f"Targets: {len(result['rows'])} · total {result['total_gib']:.3f} GiB{free_txt}")
+    lines.append(f"  {'Name':22} {'GiB':>9} {'Limit':>6} {'Growth':>8} {'Files':>8}  State")
+    for r in result["rows"]:
+        g = "   n/a" if r["growth_gib"] is None else f"{r['growth_gib']:+.3f}"
+        lines.append(f"  {r['name']:22} {r['gib']:9.3f} {r['limit_gib']:6.1f} {g:>8} {r['files']:8d}  {r['state']}")
+    for a in result["alerts"]:
+        lines.append(f"  ! [{a['severity']}] {a['type']}: {a['name']} - {a['message']}")
+    if not result["alerts"]:
+        lines.append("  no issues.")
+    lines.append("Note: StorageMonitor is read-only. It never deletes or moves files (AutoDeleteManagedFiles=false).")
+    return "\n".join(lines)
+
+
+def read_jsonl(path: str) -> list[dict]:
+    out: list[dict] = []
+    if not os.path.exists(path):
+        return out
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    return out
+
+
+def _parse_iso(ts: str) -> Optional[float]:
+    if not ts:
+        return None
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        d = _dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=_dt.timezone.utc)
+    return d.timestamp()
+
+
+def prune_jsonl_records(records: list[dict], *, retention_days: int = DEFAULT_STORAGE_RETENTION_DAYS,
+                        now: Optional[float] = None, time_key: str = "timestamp") -> list[dict]:
+    """Drop records older than retention_days (records without a parseable time are kept)."""
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - retention_days * 86400.0
+    kept: list[dict] = []
+    for rec in records:
+        ts = _parse_iso(str(rec.get(time_key, "")))
+        if ts is None or ts >= cutoff:
+            kept.append(rec)
+    return kept
+
+
+def record_storage_sample(history_path: str, result: dict, *,
+                          retention_days: int = DEFAULT_STORAGE_RETENTION_DAYS,
+                          now: Optional[float] = None) -> int:
+    """Append one StorageMonitor sample (rows+alerts) to a JSONL history, pruning old records.
+    Returns the number of history records kept after the append."""
+    records = read_jsonl(history_path)
+    records.append({
+        "timestamp": result["timestamp"],
+        "rows": [{"path": r["path"], "bytes": r["bytes"], "state": r["state"], "gib": r["gib"]} for r in result["rows"]],
+        "alerts": result["alerts"],
+    })
+    records = prune_jsonl_records(records, retention_days=retention_days, now=now)
+    parent = os.path.dirname(history_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = history_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(tmp, history_path)
+    return len(records)
+
+
+def previous_storage_bytes(records: list[dict], time_key: str = "timestamp") -> dict[str, int]:
+    """path (normcase) -> bytes from the most recent record where that path was State OK."""
+    prev: dict[str, int] = {}
+    for rec in records:
+        for row in rec.get("rows", []):
+            if row.get("state") == "OK":
+                try:
+                    prev[os.path.normcase(str(row.get("path", "")))] = int(row.get("bytes", 0))
+                except (TypeError, ValueError):
+                    continue
+    return prev
+
+
+# --- MemoryMonitor v1.2 ------------------------------------------------
+
+def analyze_memory_trend(
+    samples: list[dict],
+    *,
+    boot_id: Optional[str] = None,
+    handle_growth_per_hour: float = DEFAULT_HANDLE_GROWTH_PER_HOUR,
+    thread_growth_per_hour: float = DEFAULT_THREAD_GROWTH_PER_HOUR,
+    high_memory_percent: float = DEFAULT_HIGH_MEMORY_PERCENT,
+    min_samples: int = 2,
+    top_n: int = 20,
+) -> dict:
+    """Leak trend over one boot session: per-group and per-process identity growth
+    (FirstGiB -> LastGiB -> DeltaGiB), handle/thread growth alerts and a >=80% RAM cause report.
+    PID reuse is prevented by keying on the sample's `identity` (pid + start time)."""
+    ordered = sorted(samples, key=lambda s: _parse_iso(str(s.get("time", ""))) or 0.0)
+    if ordered:
+        boot = boot_id or ordered[-1].get("boot_id") or ""
+        ordered = [s for s in ordered if (s.get("boot_id") or "") == boot]
+    else:
+        boot = boot_id or ""
+
+    group_acc: dict[str, list[tuple[dict, dict]]] = {}
+    proc_acc: dict[str, list[tuple[dict, dict]]] = {}
+    for s in ordered:
+        for g in s.get("groups") or []:
+            group_acc.setdefault(str(g.get("name", "")).lower(), []).append((s, g))
+        for p in s.get("processes") or []:
+            ident = str(p.get("identity") or f"{p.get('pid', '')}|{p.get('start', '')}")
+            proc_acc.setdefault(ident, []).append((s, p))
+
+    def _row(seq: list[dict]) -> dict:
+        first, last = seq[0], seq[-1]
+        fg = float(first.get("private_gib", 0.0) or 0.0)
+        lg = float(last.get("private_gib", 0.0) or 0.0)
+        vals = [float(x.get("private_gib", 0.0) or 0.0) for x in seq]
+        return {
+            "samples": len(seq),
+            "first_gib": round(fg, 4), "last_gib": round(lg, 4),
+            "delta_gib": round(lg - fg, 4),
+            "min_gib": round(min(vals), 4), "max_gib": round(max(vals), 4),
+            "first_count": int(first.get("count", 1) or 1),
+            "last_count": int(last.get("count", 1) or 1),
+        }
+
+    groups: list[dict] = []
+    for name, pairs in group_acc.items():
+        if len(pairs) < min_samples:
+            continue
+        row = _row([g for _, g in pairs])
+        row["name"] = name
+        groups.append(row)
+    groups.sort(key=lambda r: (-r["delta_gib"], -r["last_gib"], r["name"]))
+
+    processes: list[dict] = []
+    for ident, pairs in proc_acc.items():
+        if len(pairs) < min_samples:
+            continue
+        row = _row([p for _, p in pairs])
+        row["identity"] = ident
+        row["name"] = str(pairs[-1][1].get("name", ""))
+        row["pid"] = pairs[-1][1].get("pid")
+        row["start"] = pairs[-1][1].get("start", "")
+        processes.append(row)
+    processes.sort(key=lambda r: (-r["delta_gib"], r["identity"]))
+    processes = processes[:top_n]
+
+    alerts: list[dict] = []
+    # handle / thread growth per group (needs at least two samples with a positive interval)
+    for name, pairs in group_acc.items():
+        if len(pairs) < min_samples:
+            continue
+        seq = [g for _, g in pairs]
+        hours = _pairs_duration_hours(pairs)
+        if hours <= 0:
+            continue
+        dh = int(seq[-1].get("handles", 0) or 0) - int(seq[0].get("handles", 0) or 0)
+        dt_ = int(seq[-1].get("threads", 0) or 0) - int(seq[0].get("threads", 0) or 0)
+        if dh / hours >= handle_growth_per_hour:
+            alerts.append({"type": "HANDLE_GROWTH", "name": name,
+                           "message": f"+{dh} handles over {hours:.2f}h ({dh / hours:.0f}/h >= {handle_growth_per_hour:g}/h)"})
+        if dt_ / hours >= thread_growth_per_hour:
+            alerts.append({"type": "THREAD_GROWTH", "name": name,
+                           "message": f"+{dt_} threads over {hours:.2f}h ({dt_ / hours:.0f}/h >= {thread_growth_per_hour:g}/h)"})
+
+    # high-memory cause report (Mem Reduct 80%+ question)
+    hi_samples = [s for s in ordered if float(s.get("used_percent", 0.0) or 0.0) >= high_memory_percent]
+    peak = max(ordered, key=lambda s: float(s.get("used_percent", 0.0) or 0.0)) if ordered else None
+    peak_groups: list[dict] = []
+    if peak is not None:
+        gs = sorted(peak.get("groups") or [], key=lambda g: -float(g.get("private_gib", 0.0) or 0.0))
+        peak_groups = [{"name": g.get("name"), "private_gib": float(g.get("private_gib", 0.0) or 0.0),
+                        "count": int(g.get("count", 1) or 1)} for g in gs[:5]]
+    high_memory = {
+        "threshold_percent": high_memory_percent,
+        "count": len(hi_samples),
+        "percent_of_samples": round(100.0 * len(hi_samples) / len(ordered), 2) if ordered else 0.0,
+        "peak_time": peak.get("time") if peak else None,
+        "peak_used_percent": float(peak.get("used_percent", 0.0) or 0.0) if peak else 0.0,
+        "peak_top_groups": peak_groups,
+    }
+
+    notes: list[str] = []
+    if hi_samples:
+        notes.append("Mem Reduct trims working sets; commit and private bytes stay. The peak samples above show "
+                     "which process group actually holds the memory - fix the cause, not the counter.")
+    if len(ordered) < 2:
+        notes.append("Only one sample in this boot session - trend needs at least two samples (5-minute cadence recommended).")
+
+    last = ordered[-1] if ordered else {}
+    return {
+        "boot_id": boot,
+        "sample_count": len(ordered),
+        "discarded_other_boot_samples": len(samples) - len(ordered),
+        "first_time": ordered[0].get("time") if ordered else None,
+        "last_time": ordered[-1].get("time") if ordered else None,
+        "last_used_percent": float(last.get("used_percent", 0.0) or 0.0),
+        "last_commit_percent": float(last.get("commit_percent", 0.0) or 0.0),
+        "groups": groups,
+        "processes": processes,
+        "alerts": alerts,
+        "high_memory": high_memory,
+        "notes": notes,
+        "read_only": True,
+    }
+
+
+def _pairs_duration_hours(pairs: list[tuple[dict, dict]]) -> float:
+    """Hours between the first and last sample that contained this group."""
+    if len(pairs) < 2:
+        return 0.0
+    t_first = _parse_iso(str(pairs[0][0].get("time", "")))
+    t_last = _parse_iso(str(pairs[-1][0].get("time", "")))
+    if t_first is None or t_last is None:
+        return 0.0
+    return max(0.0, (t_last - t_first) / 3600.0)
+
+
+def render_memory_trend_report(analysis: dict) -> str:
+    lines: list[str] = []
+    boot = str(analysis.get("boot_id") or "-")[:19]
+    lines.append(f"=== win-sweep MemoryTrend [boot {boot}] samples {analysis['sample_count']} · "
+                 f"{analysis.get('first_time') or '-'} -> {analysis.get('last_time') or '-'} ===")
+    hm = analysis["high_memory"]
+    lines.append(f"RAM: last {analysis['last_used_percent']:.1f}% · commit {analysis['last_commit_percent']:.1f}% · "
+                 f"samples >= {hm['threshold_percent']:.0f}%: {hm['count']} ({hm['percent_of_samples']:.1f}%)")
+    lines.append("")
+    lines.append("===== GROUP MEMORY TREND (current boot session) =====")
+    lines.append(f"{'Name':18} {'Samples':>7} {'FirstGiB':>9} {'LastGiB':>9} {'DeltaGiB':>9} {'MinGiB':>8} {'MaxGiB':>8} {'FirstCount':>10} {'LastCount':>9}")
+    for g in analysis["groups"]:
+        lines.append(f"{g['name']:18} {g['samples']:7d} {g['first_gib']:9.4f} {g['last_gib']:9.4f} {g['delta_gib']:+9.4f} "
+                     f"{g['min_gib']:8.4f} {g['max_gib']:8.4f} {g['first_count']:10d} {g['last_count']:9d}")
+    if not analysis["groups"]:
+        lines.append("  (no group has two samples in this boot session yet)")
+    if analysis["processes"]:
+        lines.append("")
+        lines.append("===== PROCESS IDENTITY TREND (pid + start time) =====")
+        for p in analysis["processes"][:10]:
+            lines.append(f"  {p['name']:16} pid {str(p['pid']):>6} samples {p['samples']:3d}  "
+                         f"{p['first_gib']:.3f} -> {p['last_gib']:.3f} GiB ({p['delta_gib']:+.3f})")
+    if analysis["alerts"]:
+        lines.append("")
+        for a in analysis["alerts"]:
+            lines.append(f"  ! {a['type']}: {a['name']} - {a['message']}")
+    if hm["peak_top_groups"]:
+        lines.append("")
+        lines.append(f"===== HIGH-MEMORY CAUSE (peak {hm['peak_used_percent']:.1f}% at {hm['peak_time']}) =====")
+        for g in hm["peak_top_groups"]:
+            lines.append(f"  {g['name']:18} private {g['private_gib']:.2f} GiB  ({g['count']} procs)")
+    for n in analysis.get("notes", []):
+        lines.append(f"  -> {n}")
+    lines.append("Read-only: no process is terminated and no memory is forcibly cleaned.")
+    return "\n".join(lines)
+
+
+def append_memory_sample(samples_path: str, sample: dict, *,
+                         retention_days: int = DEFAULT_MEMORY_RETENTION_DAYS,
+                         now: Optional[float] = None) -> list[dict]:
+    """Append one MemoryMonitor v1.2 sample to a JSONL file, pruning records older than
+    retention_days (14 days). Returns the kept samples (oldest first)."""
+    samples = read_jsonl(samples_path)
+    samples.append(sample)
+    samples = prune_jsonl_records(samples, retention_days=retention_days, now=now, time_key="time")
+    parent = os.path.dirname(samples_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = samples_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        for rec in samples:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(tmp, samples_path)
+    return samples
+
+
+def find_orphan_processes(processes: list[dict]) -> dict:
+    """Orphan detection: a process whose parent PID no longer exists (stockfish* flagged HIGH).
+    REPORT ONLY - win-sweep never terminates a process.
+
+    Note: Windows recycles PIDs, so a missing parent PID is a hint, not proof; confirm
+    start times before acting."""
+    pids = set()
+    for p in processes:
+        try:
+            pids.add(int(p.get("pid")))
+        except (TypeError, ValueError):
+            continue
+    orphans: list[dict] = []
+    stockfish: list[dict] = []
+    for p in processes:
+        try:
+            pid = int(p.get("pid"))
+            ppid = int(p.get("ppid", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if ppid <= 0 or ppid == pid or ppid in pids:
+            continue
+        name = str(p.get("name", ""))
+        row = {"pid": pid, "ppid": ppid, "name": name, "start": p.get("start", ""),
+               "private_mib": round(float(p.get("private_bytes", 0) or 0) / (1024.0 * 1024.0), 1),
+               "priority": "HIGH" if name.lower().startswith("stockfish") else "NORMAL"}
+        orphans.append(row)
+        if row["priority"] == "HIGH":
+            stockfish.append(row)
+    orphans.sort(key=lambda r: (0 if r["priority"] == "HIGH" else 1, -r["private_mib"], r["pid"]))
+    return {
+        "processes_scanned": len(processes),
+        "orphans": orphans,
+        "stockfish_flagged": stockfish,
+        "report_only": True,
+        "note": "Report only - no process is terminated. Windows reuses PIDs; confirm start times before acting.",
+    }
+
+
+def render_orphan_report(result: dict) -> str:
+    lines = [f"=== win-sweep Orphans (report only) === scanned {result['processes_scanned']} processes · "
+             f"orphans {len(result['orphans'])} · stockfish flagged {len(result['stockfish_flagged'])}"]
+    for o in result["orphans"]:
+        lines.append(f"  [{o['priority']}] {o['name']} pid {o['pid']} (dead parent {o['ppid']}) · "
+                     f"private {o['private_mib']:.1f} MiB · started {o.get('start') or '-'}")
+    if not result["orphans"]:
+        lines.append("  no orphan processes found.")
+    lines.append("Report only: win-sweep never kills processes (AutoTerminate=false). Close them yourself if you agree.")
+    return "\n".join(lines)
+
+
+# --- ArchiveVerify (Drive ZIP/SHA-256 round-trip) -----------------------
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def _parse_sha256_txt(path: str) -> tuple[dict[str, str], list[str]]:
+    """`<hash>  <filename>` lines -> ({filename: HASH uppercase}, bad_lines).
+    A non-empty line that is not `<64-hex> <filename>` marks the file as malformed."""
+    out: dict[str, str] = {}
+    bad: list[str] = []
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            parts = s.replace("*", " ").split(None, 1)
+            if len(parts) == 2 and re.fullmatch(r"[0-9A-Fa-f]{64}", parts[0]):
+                out[parts[1].strip()] = parts[0].upper()
+            else:
+                bad.append(s[:80])
+    return out, bad
+
+
+def _parse_manifest_csv(path: str) -> list[dict]:
+    import csv
+    rows: list[dict] = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for r in reader:
+            rel = (r.get("RelativePath") or "").strip()
+            if not rel:
+                continue
+            rows.append({
+                "rel": rel.replace("\\", "/"),
+                "kind": (r.get("Kind") or "File").strip(),
+                "bytes": int((r.get("Bytes") or "0").strip() or 0),
+                "sha256": (r.get("SHA256") or "").strip().upper(),
+            })
+    return rows
+
+
+def verify_archive_bundle(bundle_dir: str, drive_dir: Optional[str] = None) -> dict:
+    """Read-only round-trip verifier for a retired-folder archive bundle.
+
+    Expected in bundle_dir: one `*.zip` or `*.tar.gz` archive, `SHA256.txt`
+    (`<hash>  <file>`), `FileManifest-SHA256.csv` (RelativePath,Kind,Bytes,SHA256).
+    Checks: archive sha256 vs SHA256.txt; every manifest file's sha256/size inside
+    the archive; archive file inventory vs manifest; optional Drive copy sha256 parity.
+    Never modifies or deletes anything."""
+    checks: list[dict] = []
+
+    def add(name: str, ok: Optional[bool], detail: str) -> None:
+        status = "INFO" if ok is None else ("PASS" if ok else "FAIL")
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    bundle = os.path.abspath(bundle_dir) if bundle_dir else ""
+    if not bundle or not os.path.isdir(bundle):
+        add("BUNDLE", False, f"bundle directory not found: {bundle}")
+        return {"ok": False, "bundle": bundle, "checks": checks, "summary": "ARCHIVE_VERIFY: FAIL",
+                "files_verified": 0, "read_only": True}
+
+    archives = []
+    if os.path.isdir(bundle):
+        for name in sorted(os.listdir(bundle)):
+            low = name.lower()
+            full = os.path.join(bundle, name)
+            if os.path.isfile(full) and (low.endswith(".zip") or low.endswith(".tar.gz")):
+                archives.append(full)
+    add("ARCHIVE_PRESENT", len(archives) >= 1,
+        ", ".join(os.path.basename(a) for a in archives) or "no *.zip / *.tar.gz archive in bundle")
+
+    sha_txt = os.path.join(bundle, "SHA256.txt")
+    manifest_csv = os.path.join(bundle, "FileManifest-SHA256.csv")
+    has_sha = os.path.isfile(sha_txt)
+    has_manifest = os.path.isfile(manifest_csv)
+    add("SHA256.txt", has_sha, sha_txt if has_sha else "missing SHA256.txt")
+    add("FileManifest-SHA256.csv", has_manifest, manifest_csv if has_manifest else "missing manifest")
+    add("ArchivedPaths.txt", None if not os.path.isfile(os.path.join(bundle, "ArchivedPaths.txt")) else True,
+        "present" if os.path.isfile(os.path.join(bundle, "ArchivedPaths.txt")) else "optional file missing")
+
+    expected: dict[str, str] = {}
+    if has_sha:
+        expected, bad_lines = _parse_sha256_txt(sha_txt)
+        add("SHA256_TXT_FORMAT", len(bad_lines) == 0,
+            "every line is '<64-hex>  <filename>'" if not bad_lines else f"malformed lines: {bad_lines[:2]}")
+        listed_missing = sorted(nm for nm in expected if not os.path.isfile(os.path.join(bundle, nm)))
+        add("SHA256_TXT_FILES", len(listed_missing) == 0,
+            "all listed files exist" if not listed_missing else f"listed but missing: {listed_missing[:3]}")
+    manifest = _parse_manifest_csv(manifest_csv) if has_manifest else []
+    manifest_files = {m["rel"]: m for m in manifest if m["kind"].lower() != "directory"}
+    files_verified = 0
+
+    for arc in archives:
+        base = os.path.basename(arc)
+        actual = _sha256_file(arc)
+        want = expected.get(base)
+        add(f"ARCHIVE_SHA256[{base}]", (want is not None and want == actual) if has_sha else False,
+            f"sha256 {actual}" + (f" vs SHA256.txt {want}" if want else " (not listed in SHA256.txt)"))
+        # open and hash entries
+        member_hashes: dict[str, tuple[int, str]] = {}
+        try:
+            if base.lower().endswith(".zip"):
+                import zipfile
+                with zipfile.ZipFile(arc, "r") as zf:
+                    bad = zf.testzip()
+                    add(f"ZIP_CRC[{base}]", bad is None, "all entries pass CRC" if bad is None else f"corrupt entry: {bad}")
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        rel = info.filename.replace("\\", "/")
+                        h = hashlib.sha256()
+                        with zf.open(info, "r") as fh:
+                            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                                h.update(chunk)
+                        member_hashes[rel] = (info.file_size, h.hexdigest().upper())
+            else:
+                import tarfile
+                with tarfile.open(arc, "r:gz") as tf:
+                    for info in tf.getmembers():
+                        if not info.isfile():
+                            continue
+                        rel = info.name.replace("\\", "/").lstrip("./")
+                        h = hashlib.sha256()
+                        fh = tf.extractfile(info)
+                        if fh is None:
+                            continue
+                        with fh:
+                            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                                h.update(chunk)
+                        member_hashes[rel] = (info.size, h.hexdigest().upper())
+        except Exception as exc:  # corrupt archive or unsupported format
+            add(f"ARCHIVE_OPEN[{base}]", False, f"{type(exc).__name__}: {exc}")
+            continue
+
+        if has_manifest:
+            missing = sorted(rel for rel in manifest_files if rel not in member_hashes)
+            mismatched = []
+            size_bad = []
+            for rel, m in manifest_files.items():
+                if rel not in member_hashes:
+                    continue
+                sz, digest = member_hashes[rel]
+                if m["sha256"] and digest != m["sha256"]:
+                    mismatched.append(rel)
+                if m["bytes"] and sz != m["bytes"]:
+                    size_bad.append(rel)
+            extra = sorted(rel for rel in member_hashes if rel not in manifest_files)
+            add(f"MANIFEST_FILES[{base}]", len(missing) == 0, f"{len(manifest_files)} manifest files, missing {len(missing)}"
+                + (f": {missing[:3]}" if missing else ""))
+            add(f"SHA256_ROUNDTRIP[{base}]", len(mismatched) == 0, f"mismatched {len(mismatched)}"
+                + (f": {mismatched[:3]}" if mismatched else " (every file hash matches the manifest)"))
+            add(f"BYTES_ROUNDTRIP[{base}]", len(size_bad) == 0, f"size mismatches {len(size_bad)}"
+                + (f": {size_bad[:3]}" if size_bad else ""))
+            add(f"MANIFEST_EXTRA[{base}]", len(extra) == 0, f"extra members not in manifest: {len(extra)}"
+                + (f": {extra[:3]}" if extra else ""))
+            files_verified += len(manifest_files) - len(missing)
+
+    drive_ok: Optional[bool] = None
+    if drive_dir:
+        drive = os.path.abspath(drive_dir)
+        if not os.path.isdir(drive):
+            drive_ok = False
+            add("DRIVE_COPY", False, f"drive directory not found: {drive}")
+        else:
+            mismatches: list[str] = []
+            compared = 0
+            for dirpath, _dirs, fnames in os.walk(bundle):
+                for fn in fnames:
+                    full = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(full, bundle).replace("\\", "/")
+                    other = os.path.join(drive, rel.replace("/", os.sep))
+                    if not os.path.isfile(other):
+                        mismatches.append(f"missing in drive: {rel}")
+                        continue
+                    if os.path.getsize(other) != os.path.getsize(full) or _sha256_file(other) != _sha256_file(full):
+                        mismatches.append(f"hash mismatch: {rel}")
+                        continue
+                    compared += 1
+            drive_ok = not mismatches
+            add("DRIVE_COPY", drive_ok, f"{compared} files identical"
+                + (f"; {len(mismatches)} problems: {mismatches[:3]}" if mismatches else f" in {drive}"))
+    ok = all(c["status"] != "FAIL" for c in checks)
+    return {"ok": ok, "bundle": bundle, "drive_dir": os.path.abspath(drive_dir) if drive_dir else None,
+            "checks": checks, "summary": "ARCHIVE_VERIFY: PASS" if ok else "ARCHIVE_VERIFY: FAIL",
+            "files_verified": files_verified, "drive_ok": drive_ok, "read_only": True}
+
+
+def render_archive_verify_report(result: dict) -> str:
+    lines = [f"=== win-sweep ArchiveVerify (read-only) === {result.get('bundle') or '-'}"]
+    for c in result["checks"]:
+        lines.append(f"[{c['status']}] {c['name']} · {c['detail']}")
+    lines.append(f"Files verified inside archives: {result['files_verified']}")
+    if result.get("drive_ok") is not None:
+        lines.append(f"DRIVE_COPY: {'PASS' if result['drive_ok'] else 'FAIL'}")
+    lines.append(result["summary"])
+    lines.append("No files were modified or deleted (read-only).")
+    return "\n".join(lines)
+
+
+# --- TempDryRun (safe Temp cleanup dry-run) -----------------------------
+
+def analyze_temp_cleanup(temp_root: str, *, min_age_hours: float = 24.0,
+                         now: Optional[float] = None,
+                         lock_fresh_minutes: float = 60.0) -> dict:
+    """Dry-run only: classify the top-level entries of a temp folder.
+    Nothing is ever deleted here. DiagOutputDir bypass sentinels are protected."""
+    now_ts = time.time() if now is None else float(now)
+    root = os.path.abspath(temp_root) if temp_root else ""
+    items: list[dict] = []
+    if root and os.path.isdir(root):
+        try:
+            with os.scandir(root) as it:
+                entries = list(it)
+        except OSError:
+            entries = []
+        for entry in entries:
+            name = entry.name
+            try:
+                is_link = _is_reparse_or_link(entry)
+                is_dir = entry.is_dir(follow_symlinks=False) and not is_link
+                is_file = entry.is_file(follow_symlinks=False) and not is_link
+            except OSError:
+                continue
+            item = {"name": name, "path": entry.path, "kind": "dir" if is_dir else "file",
+                    "bytes": 0, "files": 0, "age_hours": 0.0, "class": "", "vs_installer_extract": False}
+            if is_link:
+                item["class"] = "REPARSE_SKIPPED"
+                items.append(item)
+                continue
+            newest = 0.0
+            try:
+                st = entry.stat(follow_symlinks=False)
+                newest = st.st_mtime
+                if is_file:
+                    item["bytes"] = st.st_size
+                    item["files"] = 1
+            except OSError:
+                continue
+            has_hold = False
+            has_sensitive = ""
+            has_diag = is_diag_bypass_file(name, item["bytes"]) if is_file else False
+            fresh_lock = False
+            setup_exe = False
+            if is_dir:
+                stack = [entry.path]
+                while stack:
+                    cur = stack.pop()
+                    try:
+                        with os.scandir(cur) as sub:
+                            subs = list(sub)
+                    except OSError:
+                        continue
+                    for s in subs:
+                        try:
+                            if _is_reparse_or_link(s):
+                                continue
+                            if s.is_dir(follow_symlinks=False):
+                                stack.append(s.path)
+                                continue
+                            st2 = s.stat(follow_symlinks=False)
+                            item["bytes"] += st2.st_size
+                            item["files"] += 1
+                            if st2.st_mtime > newest:
+                                newest = st2.st_mtime
+                            nl = s.name.lower()
+                            if nl in HOLD_NAMES:
+                                has_hold = True
+                            if is_sensitive_file(nl) and not has_sensitive:
+                                has_sensitive = s.name
+                            if is_diag_bypass_file(s.name, st2.st_size):
+                                has_diag = True
+                            if is_lock_like(nl) and (now_ts - st2.st_mtime) < lock_fresh_minutes * 60.0:
+                                fresh_lock = True
+                            if nl == "setup.exe" and cur == entry.path:
+                                setup_exe = True
+                        except OSError:
+                            continue
+            item["bytes"] = int(item["bytes"])
+            item["files"] = int(item["files"])
+            item["age_hours"] = round(max(0.0, (now_ts - newest) / 3600.0), 2) if newest > 0 else 9999.0
+            item["vs_installer_extract"] = bool(is_dir and setup_exe)
+            if has_diag or name.lower() in DIAG_BYPASS_NAMES:
+                item["class"] = "PROTECTED_DIAG_BYPASS"
+            elif has_hold:
+                item["class"] = "PROTECTED_HOLD"
+            elif has_sensitive:
+                item["class"] = "PROTECTED_SENSITIVE"
+            elif fresh_lock:
+                item["class"] = "ACTIVE_LOCK"
+            elif item["age_hours"] < min_age_hours:
+                item["class"] = "RECENT"
+            else:
+                item["class"] = "CANDIDATE"
+            items.append(item)
+    candidates = [i for i in items if i["class"] == "CANDIDATE"]
+    candidates.sort(key=lambda i: (-i["bytes"], i["name"]))
+    others = [i for i in items if i["class"] != "CANDIDATE"]
+    others.sort(key=lambda i: (-i["bytes"], i["name"]))
+    return {
+        "temp_root": root, "min_age_hours": min_age_hours,
+        "scanned_at": _dt.datetime.fromtimestamp(now_ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "items": candidates + others,
+        "candidate_count": len(candidates),
+        "candidate_bytes": sum(i["bytes"] for i in candidates),
+        "protected_count": sum(1 for i in items if i["class"].startswith("PROTECTED")),
+        "read_only": True,
+        "note": "DRY-RUN only - TempDryRun never deletes or moves anything.",
+    }
+
+
+def render_temp_dryrun_report(result: dict) -> str:
+    lines = [f"=== win-sweep TempDryRun === root {result['temp_root'] or '-'} · "
+             f"entries {len(result['items'])} · candidates {result['candidate_count']} "
+             f"({human_bytes(result['candidate_bytes'])}) · protected {result['protected_count']}"]
+    lines.append("DRY-RUN - nothing will be deleted. Classify only; delete manually after review.")
+    for it in result["items"]:
+        extra = " (VS installer extraction folder)" if it.get("vs_installer_extract") else ""
+        lines.append(f"  [{it['class']:22}] {it['name']} · {human_bytes(it['bytes'])} · age {it['age_hours']:.1f}h · "
+                     f"files {it['files']}{extra}")
+    if not result["items"]:
+        lines.append("  (temp root is empty or missing)")
     return "\n".join(lines)
 
 
@@ -1571,6 +2509,85 @@ def _cmd_duplicates(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_storage_monitor(args: argparse.Namespace) -> int:
+    env = None
+    targets = storage_targets(env, temp_limit_gib=args.temp_limit_gib)
+    if args.root:
+        # test hook: --root key=path[:limit_gib] replaces the target list
+        cr = []
+        for spec in args.root:
+            bits = spec.split("=", 1)
+            key = bits[0]
+            rest = bits[1] if len(bits) > 1 else ""
+            if ":" in rest and rest.rsplit(":", 1)[1].replace(".", "", 1).isdigit():
+                path, lim = rest.rsplit(":", 1)
+                lim = float(lim)
+            else:
+                path, lim = rest, 1e9
+            cr.append({"key": key, "name": key, "path": path, "limit_gib": lim})
+        targets = cr
+    history = args.history
+    previous = {}
+    if history and os.path.exists(history):
+        previous = previous_storage_bytes(read_jsonl(history))
+    result = analyze_storage_monitor(targets, previous, growth_limit_gib=args.growth_limit_gib)
+    if history:
+        record_storage_sample(history, result)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_storage_monitor_report(result))
+    return 0
+
+
+def _cmd_memory_trend(args: argparse.Namespace) -> int:
+    if args.samples:
+        samples = read_jsonl(args.samples)
+    elif args.file:
+        with open(args.file, "r", encoding="utf-8-sig") as fh:
+            samples = json.load(fh)
+    else:
+        samples = []
+    analysis = analyze_memory_trend(samples, boot_id=args.boot_id, high_memory_percent=args.high_memory_percent)
+    if args.json:
+        print(json.dumps(analysis, ensure_ascii=False))
+    else:
+        print(render_memory_trend_report(analysis))
+    return 0
+
+
+def _cmd_orphans(args: argparse.Namespace) -> int:
+    if args.procs:
+        procs = read_jsonl(args.procs)
+    else:
+        with open(args.file, "r", encoding="utf-8-sig") as fh:
+            procs = json.load(fh)
+    result = find_orphan_processes(procs)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_orphan_report(result))
+    return 0
+
+
+def _cmd_archive_verify(args: argparse.Namespace) -> int:
+    result = verify_archive_bundle(args.bundle, args.drive)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_archive_verify_report(result))
+    return 0 if result["ok"] else 2
+
+
+def _cmd_temp_dryrun(args: argparse.Namespace) -> int:
+    result = analyze_temp_cleanup(args.temp_root, min_age_hours=args.min_age_hours)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_temp_dryrun_report(result))
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cleaner_core.py", description="win-sweep cross-platform reference core")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1619,6 +2636,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
     q.add_argument("--top", type=int, default=20)
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=_cmd_duplicates)
+
+    sm = sub.add_parser("storage-monitor", help="StorageMonitor v2.1 read-only pass (SIZE_LIMIT/RAPID_GROWTH)")
+    sm.add_argument("--root", action="append", default=None, help="override target: key=path[:limit_gib]")
+    sm.add_argument("--history", default=None, help="JSONL history file (30-day retention)")
+    sm.add_argument("--temp-limit-gib", type=float, default=DEFAULT_TEMP_LIMIT_GIB)
+    sm.add_argument("--growth-limit-gib", type=float, default=DEFAULT_GROWTH_LIMIT_GIB)
+    sm.add_argument("--json", action="store_true")
+    sm.set_defaults(func=_cmd_storage_monitor)
+
+    mt = sub.add_parser("memory-trend", help="MemoryMonitor v1.2 leak trend (FirstGiB/LastGiB/DeltaGiB)")
+    mt.add_argument("--samples", default=None, help="samples JSONL (one MemoryTrend sample per line)")
+    mt.add_argument("--file", default=None, help="samples JSON array")
+    mt.add_argument("--boot-id", default=None)
+    mt.add_argument("--high-memory-percent", type=float, default=DEFAULT_HIGH_MEMORY_PERCENT)
+    mt.add_argument("--json", action="store_true")
+    mt.set_defaults(func=_cmd_memory_trend)
+
+    orp = sub.add_parser("orphans", help="orphan process report (report only, never kills)")
+    orp.add_argument("--file", default=None, help="processes JSON array")
+    orp.add_argument("--procs", default=None, help="processes JSONL")
+    orp.add_argument("--json", action="store_true")
+    orp.set_defaults(func=_cmd_orphans)
+
+    av = sub.add_parser("archive-verify", help="retired folder Drive ZIP/SHA-256 round-trip verifier (read-only)")
+    av.add_argument("--bundle", required=True)
+    av.add_argument("--drive", default=None)
+    av.add_argument("--json", action="store_true")
+    av.set_defaults(func=_cmd_archive_verify)
+
+    td = sub.add_parser("temp-dryrun", help="safe Temp cleanup dry-run (never deletes)")
+    td.add_argument("--temp-root", required=True)
+    td.add_argument("--min-age-hours", type=float, default=24.0)
+    td.add_argument("--json", action="store_true")
+    td.set_defaults(func=_cmd_temp_dryrun)
     return p
 
 
