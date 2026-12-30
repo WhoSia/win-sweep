@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -1714,6 +1715,361 @@ class TempDryRunTests(TempCase):
         data = json.loads(buf.getvalue())
         self.assertEqual(data["candidate_count"], 1)
 
+
+class AgentSessionsTests(TempCase):
+    """v0.3 -Mode AgentSessions (.claude projects + .codex telemetry guards)."""
+
+    def _age(self, path, days=30):
+        t = time.time() - days * 86400.0
+        os.utime(path, (t, t))
+
+    def _build_fixture(self):
+        claude = os.path.join(self.tmp, ".claude")
+        codex = os.path.join(self.tmp, ".codex")
+        a = os.path.join(claude, "projects", "proj-alpha")
+        b = os.path.join(claude, "projects", "proj-beta")
+        write_text(os.path.join(a, "old-session.jsonl"), '{"old":1}\n')
+        write_text(os.path.join(a, "recent-session.jsonl"), '{"recent":1}\n')
+        write_text(os.path.join(a, "CLAUDE.md"), "rules\n")
+        write_text(os.path.join(a, "settings.json"), "{}\n")
+        write_text(os.path.join(a, "memory", "notes.md"), "mem\n")
+        write_text(os.path.join(a, "cache", "old.tmp"), "cache\n")
+        write_text(os.path.join(b, "old-session.jsonl"), '{"beta":1}\n')
+        for rel in ("proj-alpha/old-session.jsonl", "proj-alpha/CLAUDE.md",
+                    "proj-alpha/settings.json", "proj-alpha/memory/notes.md",
+                    "proj-alpha/memory", "proj-alpha/cache/old.tmp", "proj-alpha/cache",
+                    "proj-beta/old-session.jsonl"):
+            self._age(os.path.join(claude, "projects", rel))
+        # Codex safe stale targets
+        write_text(os.path.join(codex, ".tmp", "old.bin"), "t" * 50)
+        write_text(os.path.join(codex, "archived_sessions", "old.jsonl"), "a" * 60)
+        write_text(os.path.join(codex, "cache", "old.dat"), "c" * 70)
+        write_text(os.path.join(codex, "sessions", "2025", "old-rollout.jsonl"), "s" * 80)
+        write_text(os.path.join(codex, "sessions", "2026", "recent-rollout.jsonl"), "r" * 10)
+        write_text(os.path.join(codex, "log", "old.log"), "l" * 20)
+        write_text(os.path.join(codex, "tmp", "old.tmp"), "p" * 30)
+        for rel in (".tmp/old.bin", "archived_sessions/old.jsonl", "cache/old.dat",
+                    "sessions/2025/old-rollout.jsonl", "sessions/2025", "log/old.log", "tmp/old.tmp"):
+            self._age(os.path.join(codex, rel))
+        # Report-only .chatgpt-projects
+        write_bytes(os.path.join(codex, ".chatgpt-projects", "bigproj", "data.bin"), b"d" * 2048)
+        self._age(os.path.join(codex, ".chatgpt-projects", "bigproj", "data.bin"))
+        self._age(os.path.join(codex, ".chatgpt-projects", "bigproj"))
+        # Hard-protected files (old mtimes so age never saves them)
+        write_text(os.path.join(codex, "auth.json"), '{"token":"SECRET-AUTH-TOKEN-DO-NOT-TOUCH"}\n')
+        write_text(os.path.join(codex, "config.toml"), "model = 'x'\n")
+        write_text(os.path.join(codex, "AGENTS.md"), "rules\n")
+        write_text(os.path.join(codex, "skills", "s.md"), "skill\n")
+        write_text(os.path.join(codex, "memories", "m.md"), "mem\n")
+        write_text(os.path.join(codex, "rules", "r.md"), "rule\n")
+        for rel in ("auth.json", "config.toml", "AGENTS.md", "skills/s.md", "memories/m.md", "rules/r.md"):
+            self._age(os.path.join(codex, rel))
+        return claude, codex
+
+    def test_dry_run_default_never_deletes(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex)
+        self.assertEqual(plan["candidate_count"], 9)
+        self.assertTrue(plan["dry_run"])
+        self.assertFalse(plan["applied"])
+        res = cc.execute_agent_sessions(plan, apply=False)
+        self.assertFalse(res["applied"])
+        self.assertEqual(res["deleted_count"], 0)
+        self.assertTrue(os.path.exists(os.path.join(claude, "projects", "proj-alpha", "old-session.jsonl")))
+        self.assertTrue(os.path.exists(os.path.join(codex, ".tmp", "old.bin")))
+        text = cc.render_agent_sessions_report(res)
+        self.assertIn("DRY-RUN", text)
+        self.assertIn("nothing was deleted", text)
+
+    def test_claude_targets_only_stale_jsonl_and_cache(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex, providers=("claude",))
+        paths = [c["path"] for c in plan["candidates"]]
+        self.assertEqual(plan["candidate_count"], 3)
+        joined = "\n".join(paths)
+        self.assertIn("old-session.jsonl", joined)
+        self.assertIn(os.path.join("proj-alpha", "cache"), joined)
+        self.assertNotIn("recent-session.jsonl", joined)
+        self.assertNotIn("CLAUDE.md", joined)
+        self.assertNotIn("settings.json", joined)
+        self.assertNotIn("notes.md", joined)
+        names = [p["name"] for p in plan["claude"]["protected"]]
+        self.assertIn("CLAUDE.md", names)
+        self.assertIn("settings.json", names)
+        self.assertIn("notes.md", names)
+
+    def test_codex_safe_targets_and_recent_kept(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex, providers=("codex",))
+        paths = [c["path"].replace("\\", "/") for c in plan["candidates"]]
+        self.assertEqual(plan["candidate_count"], 6)
+        for frag in ("/.tmp/old.bin", "/archived_sessions/old.jsonl", "/cache/old.dat",
+                     "/sessions/2025", "/log/old.log", "/tmp/old.tmp"):
+            self.assertTrue(any(p.endswith(frag) for p in paths), frag)
+        self.assertFalse(any("recent-rollout" in p for p in paths))
+
+    def test_codex_hard_protected_never_candidate_and_auth_never_opened(self):
+        claude, codex = self._build_fixture()
+        auth = os.path.abspath(os.path.join(codex, "auth.json"))
+        opened = []
+        real_open = open
+
+        def tracking_open(file, *a, **k):
+            if isinstance(file, (str, os.PathLike)):
+                opened.append(os.path.abspath(os.fspath(file)))
+            return real_open(file, *a, **k)
+
+        archive = os.path.join(self.tmp, "out", "agent.zip")
+        with mock.patch("builtins.open", side_effect=tracking_open):
+            plan = cc.analyze_agent_sessions(claude, codex)
+            dumped = json.dumps(plan)
+            res = cc.execute_agent_sessions(plan, apply=True, archive_to=archive)
+        self.assertNotIn(auth, opened)
+        self.assertNotIn("SECRET-AUTH-TOKEN", dumped)
+        self.assertNotIn("SECRET-AUTH-TOKEN", json.dumps(res))
+        cand_paths = [os.path.abspath(c["path"]) for c in plan["candidates"]]
+        self.assertNotIn(auth, cand_paths)
+        hp = {h["name"]: h["present"] for h in plan["codex"]["hard_protected"]}
+        self.assertTrue(hp["auth.json"])
+        self.assertTrue(hp["config.toml"])
+        self.assertTrue(hp["rules"])
+        self.assertTrue(os.path.exists(auth))
+
+    def test_chatgpt_projects_report_only_never_deleted(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex)
+        cx = plan["codex"]
+        self.assertEqual(cx["report_only_totals"]["files"], 1)
+        self.assertEqual(cx["report_only_totals"]["bytes"], 2048)
+        self.assertGreaterEqual(cx["report_only_totals"]["rows"], 1)
+        row = [r for r in cx["report_only"] if r["name"] == "bigproj"][0]
+        self.assertEqual(row["bytes"], 2048)
+        self.assertEqual(row["files"], 1)
+        self.assertTrue(row["latest_mtime"])
+        self.assertFalse(any("chatgpt-projects" in c["path"] for c in plan["candidates"]))
+        res = cc.execute_agent_sessions(plan, apply=True)
+        self.assertEqual(res["deleted_count"], 9)
+        self.assertTrue(os.path.exists(os.path.join(codex, ".chatgpt-projects", "bigproj", "data.bin")))
+
+    def test_keep_days_filters_old_sessions(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex, keep_days=60)
+        self.assertEqual(plan["candidate_count"], 0)
+        plan2 = cc.analyze_agent_sessions(claude, codex, keep_days=1)
+        self.assertEqual(plan2["candidate_count"], 9)
+        self.assertFalse(any("recent-session" in c["path"] for c in plan2["candidates"]))
+
+    def test_project_filter_and_providers(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex, providers=("claude",),
+                                         project_filter="*alpha*")
+        self.assertEqual(plan["candidate_count"], 2)
+        self.assertEqual(plan["claude"]["project_count"], 1)
+        self.assertTrue(all("proj-alpha" in c["path"] for c in plan["candidates"]))
+        self.assertIsNone(plan["codex"])
+        with self.assertRaises(ValueError):
+            cc.analyze_agent_sessions(claude, codex, providers=("bogus",))
+
+    def test_apply_deletes_only_candidates(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex)
+        res = cc.execute_agent_sessions(plan, apply=True)
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["deleted_count"], 9)
+        self.assertEqual(res["errors"], [])
+        # gone
+        self.assertFalse(os.path.exists(os.path.join(claude, "projects", "proj-alpha", "old-session.jsonl")))
+        self.assertFalse(os.path.exists(os.path.join(claude, "projects", "proj-alpha", "cache")))
+        self.assertFalse(os.path.exists(os.path.join(codex, ".tmp", "old.bin")))
+        self.assertFalse(os.path.exists(os.path.join(codex, "sessions", "2025")))
+        # kept
+        for rel in (".claude/projects/proj-alpha/recent-session.jsonl",
+                    ".claude/projects/proj-alpha/CLAUDE.md",
+                    ".claude/projects/proj-alpha/settings.json",
+                    ".claude/projects/proj-alpha/memory/notes.md",
+                    ".codex/sessions/2026/recent-rollout.jsonl",
+                    ".codex/auth.json", ".codex/config.toml",
+                    ".codex/.chatgpt-projects/bigproj/data.bin"):
+            self.assertTrue(os.path.exists(os.path.join(self.tmp, rel)), rel)
+
+    def test_archive_to_dry_run_does_not_create_zip(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex)
+        zpath = os.path.join(self.tmp, "dryrun.zip")
+        res = cc.execute_agent_sessions(plan, apply=False, archive_to=zpath)
+        self.assertFalse(os.path.exists(zpath))
+        self.assertFalse(res["archive"]["created"])
+        self.assertEqual(res["deleted_count"], 0)
+        self.assertTrue(os.path.exists(os.path.join(claude, "projects", "proj-alpha", "old-session.jsonl")))
+
+    def test_apply_archive_sha256_verify_then_delete(self):
+        import zipfile
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex)
+        zpath = os.path.join(self.tmp, "out", "agent-archive.zip")
+        res = cc.execute_agent_sessions(plan, apply=True, archive_to=zpath)
+        self.assertTrue(res["applied"])
+        self.assertTrue(res["archive"]["verified"])
+        self.assertTrue(os.path.isfile(zpath))
+        self.assertEqual(res["archive"]["sha256"], cc._sha256_file(zpath))
+        self.assertEqual(res["archive"]["member_count"], 9)
+        with zipfile.ZipFile(zpath, "r") as zf:
+            names = zf.namelist()
+            self.assertEqual(len(names), 9)
+            self.assertIn("claude/projects/proj-alpha/old-session.jsonl", names)
+            self.assertIn("codex/sessions/2025/old-rollout.jsonl", names)
+            self.assertEqual(zf.read("claude/projects/proj-alpha/old-session.jsonl"), b'{"old":1}\n')
+            self.assertEqual(zf.read("codex/archived_sessions/old.jsonl"), b"a" * 60)
+        self.assertFalse(os.path.exists(os.path.join(claude, "projects", "proj-alpha", "old-session.jsonl")))
+        self.assertTrue(os.path.exists(os.path.join(claude, "projects", "proj-alpha", "recent-session.jsonl")))
+        self.assertTrue(os.path.exists(os.path.join(codex, "auth.json")))
+
+    def test_archive_verify_failure_blocks_deletion(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex)
+        zpath = os.path.join(self.tmp, "bad.zip")
+        with mock.patch.object(cc, "_verify_agent_archive", return_value=(False, "simulated mismatch")):
+            res = cc.execute_agent_sessions(plan, apply=True, archive_to=zpath)
+        self.assertFalse(res["applied"])
+        self.assertFalse(res["archive"]["verified"])
+        self.assertTrue(any("ARCHIVE_VERIFY_FAILED" in e for e in res["errors"]))
+        self.assertEqual(res["deleted_count"], 0)
+        self.assertTrue(os.path.exists(os.path.join(claude, "projects", "proj-alpha", "old-session.jsonl")))
+        self.assertTrue(os.path.exists(os.path.join(codex, ".tmp", "old.bin")))
+
+    def test_render_report_sections(self):
+        claude, codex = self._build_fixture()
+        plan = cc.analyze_agent_sessions(claude, codex)
+        text = cc.render_agent_sessions_report(plan)
+        self.assertIn("win-sweep AgentSessions (DRY-RUN)", text)
+        self.assertIn(".chatgpt-projects report-only", text)
+        self.assertIn("[report-only]", text)
+        self.assertIn("[hard-protected, never touched]", text)
+        res = cc.execute_agent_sessions(plan, apply=True, archive_to=os.path.join(self.tmp, "r.zip"))
+        text2 = cc.render_agent_sessions_report(res)
+        self.assertIn("win-sweep AgentSessions (APPLY)", text2)
+        self.assertIn("sha256", text2)
+        self.assertIn("deleted 9/9", text2)
+
+    def test_cli_agent_sessions_json_dry_run_and_apply(self):
+        claude, codex = self._build_fixture()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["agent-sessions", "--claude-root", claude, "--codex-root", codex, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["candidate_count"], 9)
+        self.assertFalse(data["applied"])
+        zpath = os.path.join(self.tmp, "cli.zip")
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cc.main(["agent-sessions", "--claude-root", claude, "--codex-root", codex,
+                           "--apply", "--archive-to", zpath, "--json"])
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(buf2.getvalue())
+        self.assertTrue(data2["applied"])
+        self.assertTrue(data2["archive"]["verified"])
+        self.assertEqual(data2["deleted_count"], 9)
+
+    def test_symlink_inside_project_is_not_followed_or_deleted(self):
+        claude, codex = self._build_fixture()
+        outside = os.path.join(self.tmp, "outside-secret.jsonl")
+        write_text(outside, "outside\n")
+        self._age(outside)
+        link = os.path.join(claude, "projects", "proj-beta", "link.jsonl")
+        try:
+            os.symlink(outside, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink unsupported")
+        plan = cc.analyze_agent_sessions(claude, codex)
+        self.assertFalse(any("link.jsonl" in c["path"] for c in plan["candidates"]))
+        res = cc.execute_agent_sessions(plan, apply=True)
+        self.assertTrue(os.path.exists(outside))
+        self.assertEqual(res["deleted_count"], 9)
+
+    def test_save_snapshot_cleans_tmp_on_replace_failure(self):
+        snap_dir = os.path.join(self.tmp, "snaps")
+        os.makedirs(snap_dir)
+        snap = {"dirs": {}, "scanned_at_epoch": time.time()}
+        with mock.patch.object(cc.os, "replace", side_effect=OSError("replace failed")):
+            with self.assertRaises(OSError):
+                cc.save_snapshot(snap, snap_dir)
+        self.assertEqual(os.listdir(snap_dir), [])
+
+
+class StorageHighlightsTests(TempCase):
+    """v0.3 harvested telemetry: Brave Service Worker Cache (>5 GiB) and VS Temp repeated installers."""
+
+    def test_brave_sw_cache_target_in_storage_targets(self):
+        env = {"local": "L", "user": "U", "win": "W", "pf86": "PF86", "programdata": "PD"}
+        by_key = {t["key"]: t for t in cc.storage_targets(env)}
+        self.assertIn("brave_sw_cache", by_key)
+        t = by_key["brave_sw_cache"]
+        self.assertEqual(t["name"], "Brave Service Worker Cache")
+        self.assertEqual(t["limit_gib"], 5.0)
+        self.assertEqual(t["path"],
+                         "L\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Service Worker\\CacheStorage")
+
+    def test_brave_sw_cache_warn_over_limit(self):
+        brave_user = os.path.join(self.tmp, "Default")
+        cache = os.path.join(brave_user, "Service Worker", "CacheStorage")
+        write_bytes(os.path.join(cache, "big.bin"), b"x" * 4096)
+        h = cc.analyze_storage_highlights(temp_root=self.tmp, brave_user_data=brave_user,
+                                          brave_warn_gib=0.000001)
+        b = h["brave_sw_cache"]
+        self.assertTrue(b["exists"])
+        self.assertEqual(b["bytes"], 4096)
+        self.assertTrue(b["warn"])
+        self.assertEqual(b["alert"], "SIZE_LIMIT")
+        text = "\n".join(cc.render_storage_highlights(h))
+        self.assertIn("Brave Service Worker Cache", text)
+        self.assertIn("SIZE_LIMIT", text)
+        h2 = cc.analyze_storage_highlights(temp_root=self.tmp, brave_user_data=brave_user)
+        self.assertFalse(h2["brave_sw_cache"]["warn"])
+
+    def test_brave_sw_cache_absent(self):
+        h = cc.analyze_storage_highlights(temp_root=self.tmp,
+                                          brave_user_data=os.path.join(self.tmp, "nope"))
+        self.assertFalse(h["brave_sw_cache"]["exists"])
+        self.assertFalse(h["brave_sw_cache"]["warn"])
+
+    def test_vs_temp_repeated_installer_folders(self):
+        troot = os.path.join(self.tmp, "temp")
+        write_bytes(os.path.join(troot, "inst1", "setup.exe"), b"x" * 100)
+        write_bytes(os.path.join(troot, "inst1", "pkg.msi"), b"y" * 200)
+        write_bytes(os.path.join(troot, "inst2", "setup.exe"), b"x" * 100)
+        write_bytes(os.path.join(troot, "other", "file.txt"), b"z" * 10)
+        h = cc.analyze_storage_highlights(temp_root=troot, brave_user_data=os.path.join(self.tmp, "nope"))
+        v = h["vs_temp"]
+        self.assertEqual(v["folder_count"], 2)
+        self.assertTrue(v["repeated"])
+        self.assertTrue(v["warn"])
+        self.assertEqual(v["alert"], "REPEATED_EXTRACTION")
+        self.assertEqual(v["bytes"], 400)
+        text = "\n".join(cc.render_storage_highlights(h))
+        self.assertIn("VS Temp: 2 installer folders", text)
+        self.assertIn("REPEATED_EXTRACTION", text)
+
+    def test_vs_temp_single_folder_not_repeated(self):
+        troot = os.path.join(self.tmp, "temp")
+        write_bytes(os.path.join(troot, "inst1", "setup.exe"), b"x" * 100)
+        h = cc.analyze_storage_highlights(temp_root=troot, brave_user_data=os.path.join(self.tmp, "nope"))
+        v = h["vs_temp"]
+        self.assertEqual(v["folder_count"], 1)
+        self.assertFalse(v["repeated"])
+        self.assertFalse(v["warn"])
+
+    def test_cli_highlights_json(self):
+        troot = os.path.join(self.tmp, "temp")
+        write_bytes(os.path.join(troot, "inst1", "setup.exe"), b"x" * 100)
+        write_bytes(os.path.join(troot, "inst2", "setup.exe"), b"x" * 100)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["highlights", "--temp-root", troot, "--local-root", self.tmp, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["vs_temp"]["folder_count"], 2)
+        self.assertIn("brave_sw_cache", data)
 
 
 if __name__ == "__main__":
