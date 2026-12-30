@@ -22,6 +22,11 @@ CLI examples
   python3 cleaner_core.py delta --before a.json --after b.json
   python3 cleaner_core.py memory --file memory.json
   python3 cleaner_core.py duplicates --root <folder> --min-mb 100
+  python3 cleaner_core.py storage-monitor --history storage-history.jsonl      # v0.2 StorageMonitor v2.1
+  python3 cleaner_core.py memory-trend --samples memory-samples.jsonl          # v0.2 MemoryMonitor v1.2
+  python3 cleaner_core.py orphans --file processes.json                        # v0.2 report only
+  python3 cleaner_core.py archive-verify --bundle <dir> [--drive <dir>]        # v0.2 ZIP/SHA-256 round-trip
+  python3 cleaner_core.py temp-dryrun --temp-root <dir>                        # v0.2 dry-run only
 """
 from __future__ import annotations
 

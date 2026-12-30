@@ -24,6 +24,11 @@
     Clean           : dry-run by default. With -Apply, moves to the Recycle Bin (or -QuarantineDir)
     Watch           : refresh memory/disk every -Interval seconds (Ctrl+C to stop)
     GenCommands     : generate reviewable PowerShell commands per finding (-WhatIf first)
+    StorageMonitor  : v0.2 read-only StorageMonitor v2.1 (Temp 2 GiB / growth 0.5 GiB / 30-day history / reparse-blocked)
+    MemoryTrend     : v0.2 MemoryMonitor v1.2 sample + leak trend (FirstGiB -> LastGiB -> DeltaGiB, 14-day JSONL)
+    Orphans         : v0.2 orphan process report (stockfish* HIGH) - report only, never kills
+    ArchiveVerify   : v0.2 retired-folder archive round-trip (SHA256.txt / ZIP member sha256 vs manifest / -DriveDir copy)
+    TempDryRun      : v0.2 safe Temp cleanup dry-run (classify only; DiagOutputDir bypass files protected)
 
 .PARAMETER Roots
     Scan roots. Defaults to the user profile (%USERPROFILE%).
