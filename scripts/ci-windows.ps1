@@ -254,6 +254,15 @@ Invoke-Stage -Name 'Orphans' -Body {
     Assert-Contains $t2 'report only'
 }
 
+Invoke-Stage -Name 'hidden-run.vbs launch (Orphans, hidden, exit code)' -Body {
+    $cscript = Join-Path $env:SystemRoot 'System32\cscript.exe'
+    $vbs = Join-Path $RepoDir 'scripts\hidden-run.vbs'
+    if (-not (Test-Path -LiteralPath $vbs -PathType Leaf)) { throw 'scripts/hidden-run.vbs missing' }
+    $proc = Start-Process -FilePath $cscript -ArgumentList @('//nologo', '//B', ('"' + $vbs + '"'), 'Orphans') -Wait -PassThru -NoNewWindow
+    Write-Host ("hidden-run.vbs exit code = " + $proc.ExitCode)
+    if ($proc.ExitCode -ne 0) { throw ("hidden-run.vbs exited with " + $proc.ExitCode) }
+}
+
 Invoke-Stage -Name 'InstallTask -WhatIf (no task registered)' -Body {
     $t = Invoke-WinSweep -Arguments @('-Mode', 'StorageMonitor', '-MonitorDir', $monitorDir, '-InstallTask', '-WhatIf')
     Assert-Contains $t 'WinSweep-StorageMonitor'
