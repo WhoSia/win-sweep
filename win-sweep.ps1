@@ -109,7 +109,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands')]
+    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun')]
     [string]$Mode = 'Status',
 
     [string[]]$Roots = @($env:USERPROFILE),
@@ -137,7 +137,22 @@ param(
     [string]$SnapshotDir = (Join-Path $env:LOCALAPPDATA 'WinSweep\snapshots'),
     [string]$AuditDir = (Join-Path $env:LOCALAPPDATA 'WinSweep\audit'),
     [string]$QuarantineDir = '',
-    [string]$OutFile = ''
+    [string]$OutFile = '',
+
+    [string]$MonitorDir = '',
+    [string]$ArchiveDir = '',
+    [string]$DriveDir = '',
+    [string]$TempRoot = '',
+    [double]$TempLimitGiB = 2.0,
+    [double]$GrowthLimitGiB = 0.5,
+    [int]$RetentionDays = 30,
+    [int]$MemoryRetentionDays = 14,
+    [double]$LowDiskFreeGiB = 100.0,
+    [double]$HighMemoryPercent = 80.0,
+    [int]$MinTempAgeHours = 24,
+    [switch]$Quiet,
+    [switch]$InstallTask,
+    [switch]$UninstallTask
 )
 
 Set-StrictMode -Version Latest
@@ -172,6 +187,7 @@ $script:SensitiveExact = @('.env', '.npmrc', '.pypirc', '.netrc')
 $script:SensitiveSuffixes = @('.pem', '.key', '.p12', '.pfx', '.kdbx', '.db', '.sqlite', '.sqlite3', '.duckdb')
 $script:SensitivePrefixes = @('id_rsa', 'id_ed25519', 'id_ecdsa')
 $script:HoldNames = @('.win_sweep_hold')
+$script:DiagBypassNames = @('diagoutputdir', 'rdclientautotrace')
 $script:ManifestNames = @(
     'package.json', 'pyproject.toml', 'cargo.toml', 'pom.xml', 'build.gradle',
     'build.gradle.kts', 'go.mod', 'gemfile', 'composer.json', 'setup.py',
@@ -750,6 +766,10 @@ function Resolve-Candidate {
     if ($Maps.Sensitive.ContainsKey($Path)) {
         return (& $mk 'NEVER_TOUCH' 'keep' ('PROTECTED_CONTENT_INSIDE: ' + $Maps.Sensitive[$Path]))
     }
+    # 4b) DiagOutputDir bypass sentinel (extension-less 0-byte file) -> never touch
+    if ($Maps.DiagBypass.ContainsKey($Path)) {
+        return (& $mk 'NEVER_TOUCH' 'keep' ('DIAG_BYPASS_SENTINEL: ' + $Maps.DiagBypass[$Path] + ' (extension-less 0-byte file protects a diagnostic folder)'))
+    }
     # 5) manual hold sentinel
     if ($Maps.Hold.Contains($Path)) {
         return (& $mk 'NEVER_TOUCH' 'keep' 'MANUAL_HOLD: .win_sweep_hold')
@@ -831,6 +851,7 @@ function Invoke-StorageScan {
     $dirDirectFiles = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::OrdinalIgnoreCase)
     $dirNewest = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)
     $dirSensitive = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $dirDiagBypass = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $dirLockName = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $dirLockTicks = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)
     $dirHold = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -907,6 +928,9 @@ function Invoke-StorageScan {
                         if (Test-SensitiveFile -NameLower $nl) {
                             if (-not $dirSensitive.ContainsKey($dir)) { $dirSensitive[$dir] = $entry.Name }
                         }
+                        if (Test-DiagBypassFile -Name $entry.Name -Size $size) {
+                            if (-not $dirDiagBypass.ContainsKey($dir)) { $dirDiagBypass[$dir] = $entry.Name }
+                        }
                         if ($script:HoldNames -contains $nl) { [void]$dirHold.Add($dir) }
                         if (Test-LockLike -NameLower $nl) {
                             if (($nowTicks - $ticks) -lt $lockFreshTicks) {
@@ -941,6 +965,9 @@ function Invoke-StorageScan {
                     if ($dirNewest[$dir] -gt $dirNewest[$parent]) { $dirNewest[$parent] = $dirNewest[$dir] }
                     if ($dirSensitive.ContainsKey($dir) -and -not $dirSensitive.ContainsKey($parent)) {
                         $dirSensitive[$parent] = $dirSensitive[$dir]
+                    }
+                    if ($dirDiagBypass.ContainsKey($dir) -and -not $dirDiagBypass.ContainsKey($parent)) {
+                        $dirDiagBypass[$parent] = $dirDiagBypass[$dir]
                     }
                     if ($dirHold.Contains($dir)) { [void]$dirHold.Add($parent) }
                     if ($dirLockTicks.ContainsKey($dir)) {
@@ -1029,7 +1056,7 @@ function Invoke-StorageScan {
 
     $maps = @{
         Total = $dirTotal; Direct = $dirDirect; Files = $dirFiles; Newest = $dirNewest
-        Sensitive = $dirSensitive; LockName = $dirLockName; Hold = $dirHold
+        Sensitive = $dirSensitive; LockName = $dirLockName; Hold = $dirHold; DiagBypass = $dirDiagBypass
         GitEntry = $dirGitEntry; GitBelow = $dirGitBelow
         Manifests = $dirManifests; ManifestAny = $dirManifestAny
     }
@@ -1599,6 +1626,982 @@ function Invoke-GenCommands {
 }
 
 # ---------------------------------------------------------------------------
+# 7b. v0.2 read-only monitors and verifiers
+#     StorageMonitor v2.1 · TempDryRun · MemoryMonitor v1.2 (MemoryTrend / Orphans)
+#     ArchiveVerify · hidden scheduled-task wrapper (opt-in, never auto-registered)
+#     None of these modes deletes, moves, kills or registers anything unless the
+#     user explicitly runs -InstallTask / -UninstallTask.
+# ---------------------------------------------------------------------------
+function Test-DiagBypassFile {
+    # DiagOutputDir bypass sentinel: known name, or any extension-less 0-byte file.
+    param([string]$Name, [long]$Size)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    if ($script:DiagBypassNames -contains $Name.ToLowerInvariant()) { return $true }
+    if ($Size -eq 0 -and -not $Name.Contains('.')) { return $true }
+    return $false
+}
+
+function Write-TextFileAtomic {
+    param([string]$Path, [string]$Text, [System.Text.Encoding]$Encoding)
+    $dir = [System.IO.Path]::GetDirectoryName($Path)
+    if (-not [string]::IsNullOrEmpty($dir) -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
+        [void][System.IO.Directory]::CreateDirectory($dir)
+    }
+    $tmp = $Path + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, $Text, $Encoding)
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Read-JsonlObjects {
+    param([string]$Path)
+    $list = [System.Collections.Generic.List[object]]::new()
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return ,$list }
+    try {
+        foreach ($line in @(Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+            $s = ([string]$line).Trim()
+            if ($s.Length -eq 0) { continue }
+            try { $obj = $s | ConvertFrom-Json -ErrorAction Stop; $list.Add($obj) } catch { }
+        }
+    } catch { }
+    return ,$list
+}
+
+function ConvertTo-IsoUtc {
+    param([datetime]$When)
+    return $When.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+# --- StorageMonitor v2.1 ---------------------------------------------------
+
+function Get-StorageMonitorTargets {
+    $local = $env:LOCALAPPDATA
+    $user = $env:USERPROFILE
+    $win = $env:SystemRoot
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ([string]::IsNullOrEmpty($pf86)) { $pf86 = $env:ProgramFiles }
+    $defs = @(
+        @{ key = 'temp'; name = 'User Temp'; path = $env:TEMP; limit = $TempLimitGiB; note = 'user temp root (2 GiB threshold)' }
+        @{ key = 'windows_temp'; name = 'Windows Temp'; path = (Join-Path $win 'Temp'); limit = $TempLimitGiB; note = 'Windows temp root' }
+        @{ key = 'crash_dumps'; name = 'CrashDumps'; path = (Join-Path $local 'CrashDumps'); limit = 0.5; note = 'system crash dumps' }
+        @{ key = 'wer'; name = 'WER Reports'; path = (Join-Path $local 'Microsoft\Windows\WER'); limit = 0.5; note = 'Windows Error Reporting queue' }
+        @{ key = 'visual_studio_installer'; name = 'Visual Studio Installer'; path = (Join-Path $pf86 'Microsoft Visual Studio\Installer'); limit = 3.0; note = 'installer + download cache' }
+        @{ key = 'notion_updater'; name = 'notion-updater'; path = (Join-Path $local 'notion-updater'); limit = 2.0; note = 'pending .msix installers pile up here' }
+        @{ key = 'spotify_data'; name = 'Spotify Data'; path = (Join-Path $local 'Spotify\Data'); limit = 2.0; note = 'Spotify cache/storage' }
+        @{ key = 'google_drivefs'; name = 'Google DriveFS'; path = (Join-Path $local 'Google\DriveFS'); limit = 20.0; note = 'NEVER delete - cache may hold files not yet uploaded' }
+        @{ key = 'ollama'; name = 'Ollama'; path = (Join-Path $user '.ollama'); limit = 20.0; note = 'model store (blobs)' }
+        @{ key = 'wsl'; name = 'WSL vhdx'; path = (Join-Path $local 'wsl'); limit = 30.0; note = 'ext4.vhdx virtual disks' }
+        @{ key = 'uv_cache'; name = 'uv Cache'; path = (Join-Path $local 'uv\cache'); limit = 2.0; note = 'uv package cache' }
+        @{ key = 'pip_cache'; name = 'pip Cache'; path = (Join-Path $local 'pip\Cache'); limit = 2.0; note = 'pip wheel cache' }
+        @{ key = 'cargo_registry'; name = 'Cargo Registry'; path = (Join-Path $user '.cargo\registry'); limit = 5.0; note = 'crates.io registry cache' }
+        @{ key = 'npm_cache'; name = 'npm Cache'; path = (Join-Path $local 'npm-cache'); limit = 2.0; note = 'npm cache' }
+        @{ key = 'actions_runner'; name = 'actions-runner'; path = (Join-Path $user 'actions-runner'); limit = 5.0; note = 'self-hosted runner work dirs' }
+        @{ key = 'lucas_chess_r'; name = 'LucasChessR'; path = (Join-Path $local 'Programs\LucasChessR'); limit = 1.0; note = 'chess GUI (book db + engines)' }
+        @{ key = 'brave_cache'; name = 'Brave Cache'; path = (Join-Path $local 'BraveSoftware\Brave-Browser\User Data\Default\Cache'); limit = 5.0; note = 'Brave HTTP cache' }
+        @{ key = 'codex_runtimes'; name = 'Codex Runtimes'; path = (Join-Path $user '.cache\codex-runtimes'); limit = 3.0; note = 'Codex runtime cache' }
+        @{ key = 'puccinialin'; name = 'puccinialin'; path = (Join-Path $local 'puccinialin'); limit = 2.0; note = 'Rust build cache' }
+        @{ key = 'codex_projects'; name = 'Codex Projects'; path = (Join-Path $user '.codex\.chatgpt-projects'); limit = 15.0; note = 'Codex project workspaces (review only)' }
+    )
+    $out = [System.Collections.Generic.List[object]]::new()
+    foreach ($d in $defs) {
+        if ([string]::IsNullOrWhiteSpace([string]$d.path)) { continue }
+        $out.Add([pscustomobject]@{ key = $d.key; name = $d.name; path = [string]$d.path; limit_gib = [double]$d.limit; note = $d.note })
+    }
+    return ,$out
+}
+
+function Measure-SafeTree {
+    # Reparse-point-safe folder measurement (StorageMonitor v2.1 policy).
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $res = [pscustomobject]@{ path = $Path; bytes = [long]0; gib = 0.0; files = 0; dirs = 0; errors = 0; skipped_links = 0; state = 'OK' }
+    $full = $Path
+    try { $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { $res.state = 'INACCESSIBLE'; $res.errors = 1; return $res }
+    $res.path = $full
+    $cur = $full
+    while (-not [string]::IsNullOrEmpty($cur)) {
+        if (Test-Path -LiteralPath $cur) {
+            try {
+                $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+                if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $res.state = 'REPARSE_BLOCKED'
+                    $res.skipped_links = 1
+                    return $res
+                }
+            } catch { break }
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($cur)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $cur) { break }
+        $cur = $parent
+    }
+    if (-not (Test-Path -LiteralPath $full)) { $res.state = 'ABSENT'; return $res }
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { $res.state = 'INACCESSIBLE'; $res.errors = 1; return $res }
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($full)
+    $bytes = [long]0; $files = 0; $dirs = 0; $errors = 0; $skipped = 0
+    while ($stack.Count -gt 0) {
+        $curDir = $stack.Pop()
+        $dirs++
+        $entries = @()
+        try {
+            $di = [System.IO.DirectoryInfo]::new($curDir)
+            $entries = @($di.GetFileSystemInfos())
+        } catch { $errors++; continue }
+        foreach ($e in $entries) {
+            if (Test-IsReparse -Entry $e) { $skipped++; continue }
+            if ($e -is [System.IO.DirectoryInfo]) {
+                $stack.Push($e.FullName)
+            } else {
+                try { $bytes += [long]$e.Length; $files++ } catch { $errors++ }
+            }
+        }
+    }
+    $res.bytes = $bytes
+    $res.files = $files
+    $res.dirs = $dirs
+    $res.errors = $errors
+    $res.skipped_links = $skipped
+    $res.gib = [math]::Round(([double]$bytes / 1GB), 4)
+    if ($errors -gt 0) { $res.state = 'PARTIAL' }
+    return $res
+}
+
+function Get-StorageMonitorReportText {
+    param($Result)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add(('=== win-sweep StorageMonitor [{0}] {1} ===  (read-only)' -f $Result.status, $Result.timestamp))
+    $freeTxt = ''
+    if ($null -ne $Result.free_disk_gib) { $freeTxt = (' · free disk {0:0.0} GiB' -f [double]$Result.free_disk_gib) }
+    $lines.Add(('Targets: {0} · total {1:0.000} GiB{2}' -f @($Result.rows).Count, [double]$Result.total_gib, $freeTxt))
+    $lines.Add(('  {0,-22} {1,9} {2,6} {3,8} {4,8}  State' -f 'Name', 'GiB', 'Limit', 'Growth', 'Files'))
+    foreach ($r in @($Result.rows)) {
+        $g = '   n/a'
+        if ($null -ne $r.growth_gib) { $g = ('{0:+0.000;-0.000}' -f [double]$r.growth_gib) }
+        $lines.Add(('  {0,-22} {1,9:0.000} {2,6:0.0} {3,8} {4,8}  {5}' -f $r.name, [double]$r.gib, [double]$r.limit_gib, $g, [int]$r.files, $r.state))
+    }
+    foreach ($a in @($Result.alerts)) { $lines.Add(('  ! [{0}] {1}: {2} - {3}' -f $a.severity, $a.type, $a.name, $a.message)) }
+    if (@($Result.alerts).Count -eq 0) { $lines.Add('  no issues.') }
+    $lines.Add('Note: StorageMonitor is read-only. It never deletes or moves files (AutoDeleteManagedFiles=false).')
+    return ($lines -join "`n")
+}
+
+function Invoke-StorageMonitor {
+    $targets = Get-StorageMonitorTargets
+    $historyPath = [System.IO.Path]::Combine($MonitorDir, 'storage-history.jsonl')
+    $statusPath = [System.IO.Path]::Combine($MonitorDir, 'storage-status.json')
+    $records = Read-JsonlObjects -Path $historyPath
+    $prev = @{}
+    foreach ($rec in $records) {
+        if ($null -eq $rec.rows) { continue }
+        foreach ($row in @($rec.rows)) {
+            if ($null -eq $row) { continue }
+            if ($row.state -eq 'OK' -and $null -ne $row.path) {
+                $prev[([string]$row.path).ToLowerInvariant()] = [long]$row.bytes
+            }
+        }
+    }
+    $nowUtc = (Get-Date).ToUniversalTime()
+    $ts = $nowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $alerts = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
+    foreach ($t in $targets) {
+        $p = $t.path
+        try { $p = [System.IO.Path]::GetFullPath($p).TrimEnd('\') } catch { }
+        $key = $p.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $m = Measure-SafeTree -Path $p
+        $growthRaw = $null
+        $growth = $null
+        if ($m.state -eq 'OK' -and $prev.ContainsKey($key)) {
+            $growthRaw = ([double]$m.bytes - [double]$prev[$key]) / 1GB
+            $growth = [math]::Round($growthRaw, 4)
+        }
+        $row = [pscustomobject]@{
+            key = $t.key; name = $t.name; path = $p; bytes = [long]$m.bytes; gib = [double]$m.gib
+            files = [int]$m.files; dirs = [int]$m.dirs; errors = [int]$m.errors; skipped_links = [int]$m.skipped_links
+            state = $m.state; growth_gib = $growth; limit_gib = [double]$t.limit_gib; note = $t.note
+        }
+        $rows.Add($row)
+        if ($m.state -eq 'REPARSE_BLOCKED') {
+            $alerts.Add([pscustomobject]@{ severity = 'WARNING'; name = $t.name; type = 'REPARSE_BLOCKED'; message = ('reparse point blocked: ' + $p) })
+        }
+        if ($m.state -eq 'PARTIAL') {
+            $alerts.Add([pscustomobject]@{ severity = 'INFO'; name = $t.name; type = 'SCAN_PARTIAL'; message = ('access errors: ' + $m.errors) })
+        }
+        if ([double]$t.limit_gib -gt 0 -and [double]$m.bytes -ge ([double]$t.limit_gib * 1GB)) {
+            $alerts.Add([pscustomobject]@{ severity = 'WARNING'; name = $t.name; type = 'SIZE_LIMIT'; message = ('{0:0.000} GiB >= {1:g} GiB' -f [double]$m.gib, [double]$t.limit_gib) })
+        }
+        if ($null -ne $growthRaw -and $growthRaw -ge $GrowthLimitGiB) {
+            $alerts.Add([pscustomobject]@{ severity = 'WARNING'; name = $t.name; type = 'RAPID_GROWTH'; message = ('increased by {0:+0.0000;-0.0000} GiB since the previous sample' -f $growthRaw) })
+        }
+    }
+    $freeGiB = $null
+    try { $freeGiB = [math]::Round(([double](Get-PSDrive -Name 'C').Free / 1GB), 3) } catch { $freeGiB = $null }
+    if ($null -ne $freeGiB -and $freeGiB -lt $LowDiskFreeGiB) {
+        $alerts.Add([pscustomobject]@{ severity = 'WARNING'; name = 'C:'; type = 'LOW_DISK'; message = ('free disk {0:0.0} GiB < {1:g} GiB' -f $freeGiB, $LowDiskFreeGiB) })
+    }
+    $totalGib = 0.0
+    foreach ($r in $rows) { $totalGib += [double]$r.gib }
+    $statusLabel = 'OK'
+    if ($alerts.Count -gt 0) { $statusLabel = 'WARN' }
+    $result = [pscustomobject]@{
+        timestamp = $ts
+        rows = $rows.ToArray()
+        alerts = $alerts.ToArray()
+        total_gib = [math]::Round($totalGib, 3)
+        free_disk_gib = $freeGiB
+        status = $statusLabel
+        read_only = $true
+    }
+    # history: keep RetentionDays (30) and append this sample
+    $cutoffUtc = $nowUtc.AddDays(-[double]$RetentionDays)
+    $kept = [System.Collections.Generic.List[object]]::new()
+    foreach ($rec in $records) {
+        $tval = $null
+        try { $tval = [datetimeoffset]::Parse([string]$rec.timestamp).UtcDateTime } catch { $tval = $null }
+        if ($null -eq $tval -or $tval -ge $cutoffUtc) { $kept.Add($rec) }
+    }
+    $rowMini = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $rows) {
+        $rowMini.Add([pscustomobject]@{ path = $r.path; bytes = [long]$r.bytes; state = $r.state; gib = [double]$r.gib })
+    }
+    $kept.Add([pscustomobject]@{ timestamp = $ts; rows = $rowMini.ToArray(); alerts = $alerts.ToArray() })
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($rec in $kept) { $lines.Add(($rec | ConvertTo-Json -Depth 6 -Compress)) }
+    Write-TextFileAtomic -Path $historyPath -Text (($lines -join "`n") + "`n") -Encoding $script:Utf8NoBom
+    Write-TextFileAtomic -Path $statusPath -Text ($result | ConvertTo-Json -Depth 6) -Encoding $script:Utf8NoBom
+
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 6); return }
+    if ($Quiet) { return }
+    Write-Output (Get-StorageMonitorReportText -Result $result)
+}
+
+# --- TempDryRun (safe Temp cleanup dry-run, never deletes) -----------------
+
+function Invoke-TempDryRun {
+    $root = $TempRoot
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = $env:TEMP }
+    $rootFull = $root
+    try { $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\') } catch { }
+    $nowUtc = (Get-Date).ToUniversalTime()
+    $nowTicks = [DateTime]::UtcNow.Ticks
+    $lockFreshTicks = [long](60.0 * 600000000.0)
+    $items = [System.Collections.Generic.List[object]]::new()
+    if (Test-Path -LiteralPath $rootFull -PathType Container) {
+        $di = [System.IO.DirectoryInfo]::new($rootFull)
+        foreach ($e in @($di.GetFileSystemInfos())) {
+            $name = $e.Name
+            if (Test-IsReparse -Entry $e) {
+                $items.Add([pscustomobject]@{ name = $name; path = $e.FullName; kind = 'file'; bytes = [long]0; files = 0; age_hours = 0.0; class = 'REPARSE_SKIPPED'; vs_installer_extract = $false })
+                continue
+            }
+            $isDir = ($e -is [System.IO.DirectoryInfo])
+            $bytes = [long]0
+            $files = 0
+            $newest = 0L
+            try { $newest = $e.LastWriteTimeUtc.Ticks } catch { $newest = 0L }
+            if (-not $isDir) {
+                try { $bytes = [long]$e.Length } catch { $bytes = 0L }
+                $files = 1
+            }
+            $hasHold = $false
+            $hasSensitive = ''
+            $hasDiag = $false
+            $freshLock = $false
+            $setupExe = $false
+            $kind = 'file'
+            if ($isDir) {
+                $kind = 'dir'
+                $stack = [System.Collections.Generic.Stack[string]]::new()
+                $stack.Push($e.FullName)
+                while ($stack.Count -gt 0) {
+                    $cur = $stack.Pop()
+                    $sub = @()
+                    try { $sub = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) } catch { continue }
+                    foreach ($s in $sub) {
+                        if (Test-IsReparse -Entry $s) { continue }
+                        if ($s -is [System.IO.DirectoryInfo]) { $stack.Push($s.FullName); continue }
+                        $len = [long]0
+                        $tk = [long]0
+                        try { $len = [long]$s.Length; $tk = $s.LastWriteTimeUtc.Ticks } catch { continue }
+                        $bytes += $len
+                        $files++
+                        if ($tk -gt $newest) { $newest = $tk }
+                        $nl = $s.Name.ToLowerInvariant()
+                        if ($script:HoldNames -contains $nl) { $hasHold = $true }
+                        if ([string]::IsNullOrEmpty($hasSensitive) -and (Test-SensitiveFile -NameLower $nl)) { $hasSensitive = $s.Name }
+                        if (Test-DiagBypassFile -Name $s.Name -Size $len) { $hasDiag = $true }
+                        if ((Test-LockLike -NameLower $nl) -and (($nowTicks - $tk) -lt $lockFreshTicks)) { $freshLock = $true }
+                        if ($nl -eq 'setup.exe') { $setupExe = $true }
+                    }
+                }
+            } elseif (Test-DiagBypassFile -Name $name -Size $bytes) {
+                $hasDiag = $true
+            }
+            $ageHours = 9999.0
+            if ($newest -gt 0) { $ageHours = [math]::Round([math]::Max(0.0, ($nowTicks - $newest) / 36000000000.0), 2) }
+            $cls = 'CANDIDATE'
+            if ($hasDiag -or ($script:DiagBypassNames -contains $name.ToLowerInvariant())) { $cls = 'PROTECTED_DIAG_BYPASS' }
+            elseif ($hasHold) { $cls = 'PROTECTED_HOLD' }
+            elseif (-not [string]::IsNullOrEmpty($hasSensitive)) { $cls = 'PROTECTED_SENSITIVE' }
+            elseif ($freshLock) { $cls = 'ACTIVE_LOCK' }
+            elseif ($ageHours -lt $MinTempAgeHours) { $cls = 'RECENT' }
+            $items.Add([pscustomobject]@{
+                name = $name; path = $e.FullName; kind = $kind; bytes = [long]$bytes; files = [int]$files
+                age_hours = [double]$ageHours; class = $cls; vs_installer_extract = [bool]($isDir -and $setupExe)
+            })
+        }
+    }
+    $candidates = @($items | Where-Object { $_.class -eq 'CANDIDATE' } | Sort-Object @{ Expression = { $_.bytes }; Descending = $true }, @{ Expression = { $_.name }; Ascending = $true })
+    $others = @($items | Where-Object { $_.class -ne 'CANDIDATE' } | Sort-Object @{ Expression = { $_.bytes }; Descending = $true }, @{ Expression = { $_.name }; Ascending = $true })
+    $ordered = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $candidates) { $ordered.Add($c) }
+    foreach ($o in $others) { $ordered.Add($o) }
+    $candBytes = [long]0
+    foreach ($c in $candidates) { $candBytes += [long]$c.bytes }
+    $protCount = 0
+    foreach ($o in $others) { if (([string]$o.class).StartsWith('PROTECTED')) { $protCount++ } }
+    $result = [pscustomobject]@{
+        temp_root = $rootFull
+        min_age_hours = [double]$MinTempAgeHours
+        scanned_at = $nowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        items = $ordered.ToArray()
+        candidate_count = $candidates.Count
+        candidate_bytes = $candBytes
+        protected_count = $protCount
+        read_only = $true
+        note = 'DRY-RUN only - TempDryRun never deletes or moves anything.'
+    }
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 6); return }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add(('=== win-sweep TempDryRun === root {0} · entries {1} · candidates {2} ({3}) · protected {4}' -f $result.temp_root, $ordered.Count, $candidates.Count, (Format-ByteSize $candBytes), $protCount))
+    $lines.Add('DRY-RUN - nothing will be deleted. Classify only; delete manually after review.')
+    foreach ($it in $ordered) {
+        $extra = ''
+        if ($it.vs_installer_extract) { $extra = ' (VS installer extraction folder)' }
+        $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}h · files {4}{5}' -f $it.class, $it.name, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_hours, [int]$it.files, $extra))
+    }
+    if ($ordered.Count -eq 0) { $lines.Add('  (temp root is empty or missing)') }
+    Write-Output ($lines -join "`n")
+}
+
+# --- MemoryMonitor v1.2: MemoryTrend + Orphans -----------------------------
+
+function Get-MemoryDetailSample {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+    $bootId = ''
+    try { $bootId = $os.LastBootUpTime.ToUniversalTime().ToString('o') } catch { $bootId = '' }
+    $totalMb = [double]$os.TotalVisibleMemorySize / 1024.0
+    $availableMb = [double]$os.FreePhysicalMemory / 1024.0
+    $commitGb = $null; $commitLimitGb = $null; $commitPct = $null
+    $paged = 0.0; $nonpaged = 0.0; $standby = 0.0
+    $mem = $null
+    try { $mem = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop } catch { $mem = $null }
+    if ($null -ne $mem) {
+        try { if ($null -ne $mem.AvailableMBytes) { $availableMb = [double]$mem.AvailableMBytes } } catch { }
+        try { $commitGb = [math]::Round([double]$mem.CommittedBytes / 1GB, 4) } catch { }
+        try { $commitLimitGb = [math]::Round([double]$mem.CommitLimit / 1GB, 4) } catch { }
+        try { if ([double]$mem.CommitLimit -gt 0) { $commitPct = [math]::Round(100.0 * [double]$mem.CommittedBytes / [double]$mem.CommitLimit, 2) } } catch { }
+        try { $paged = [math]::Round([double]$mem.PoolPagedBytes / 1GB, 4) } catch { }
+        try { $nonpaged = [math]::Round([double]$mem.PoolNonpagedBytes / 1GB, 4) } catch { }
+        try { $standby = [math]::Round(([double]$mem.StandbyCacheCoreBytes + [double]$mem.StandbyCacheNormalPriorityBytes + [double]$mem.StandbyCacheReserveBytes) / 1GB, 4) } catch { }
+    }
+    $cpuPct = 0.0
+    try {
+        $cpu = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Processor -ErrorAction Stop | Where-Object { $_.Name -eq '_Total' } | Select-Object -First 1
+        if ($null -ne $cpu) { $cpuPct = [double]$cpu.PercentProcessorTime }
+    } catch { }
+    $usedPercent = 0.0
+    if ($totalMb -gt 0) { $usedPercent = [math]::Round(100.0 * (1.0 - ($availableMb / $totalMb)), 1) }
+
+    $procs = @(Get-CimInstance -ClassName Win32_Process -Property Name,ProcessId,ParentProcessId,CreationDate,PrivatePageCount,WorkingSetSize,HandleCount,ThreadCount -ErrorAction Stop)
+    $groupMap = @{}
+    $procList = [System.Collections.Generic.List[object]]::new()
+    $keyNames = @('brave', 'codex', 'explorer', 'dwm', 'shellexperiencehost', 'googledrivefs', 'vmmem', 'vmmemwsl', 'crossdeviceservice', 'widgetboard')
+    foreach ($p in $procs) {
+        $pname = [string]$p.Name
+        $nl = $pname.ToLowerInvariant()
+        if ($nl.EndsWith('.exe')) { $nl = $nl.Substring(0, $nl.Length - 4) }
+        $priv = 0.0; $ws = 0.0; $handles = 0; $threads = 0
+        try { $priv = [double]$p.PrivatePageCount } catch { }
+        try { $ws = [double]$p.WorkingSetSize } catch { }
+        try { $handles = [int]$p.HandleCount } catch { }
+        try { $threads = [int]$p.ThreadCount } catch { }
+        if ($groupMap.ContainsKey($nl)) {
+            $g = $groupMap[$nl]
+            $g.count = [int]$g.count + 1
+            $g.private_bytes = [double]$g.private_bytes + $priv
+            $g.working_set_bytes = [double]$g.working_set_bytes + $ws
+            $g.handles = [int]$g.handles + $handles
+            $g.threads = [int]$g.threads + $threads
+        } else {
+            $groupMap[$nl] = [pscustomobject]@{ name = $nl; count = 1; private_bytes = $priv; working_set_bytes = $ws; handles = $handles; threads = $threads }
+        }
+        $keep = $false
+        if ($priv -ge (100 * 1MB)) { $keep = $true }
+        if ($keyNames -contains $nl) { $keep = $true }
+        if ($nl.StartsWith('stockfish')) { $keep = $true }
+        if ($keep) {
+            $startIso = ''
+            try { if ($null -ne $p.CreationDate) { $startIso = $p.CreationDate.ToUniversalTime().ToString('o') } } catch { }
+            $ident = ('{0}|{1}' -f [int]$p.ProcessId, $startIso)
+            $procList.Add([pscustomobject]@{
+                identity = $ident; pid = [int]$p.ProcessId; ppid = [int]$p.ParentProcessId; start = $startIso
+                name = $nl; private_gib = [math]::Round($priv / 1GB, 4); working_set_gib = [math]::Round($ws / 1GB, 4)
+                handles = $handles; threads = $threads
+            })
+        }
+    }
+    $groups = [System.Collections.Generic.List[object]]::new()
+    foreach ($kv in $groupMap.Values) {
+        $groups.Add([pscustomobject]@{
+            name = $kv.name; count = [int]$kv.count
+            private_gib = [math]::Round([double]$kv.private_bytes / 1GB, 4)
+            working_set_gib = [math]::Round([double]$kv.working_set_bytes / 1GB, 4)
+            handles = [int]$kv.handles; threads = [int]$kv.threads
+        })
+    }
+    $groupsArr = @($groups | Sort-Object @{ Expression = { $_.private_gib }; Descending = $true }, @{ Expression = { $_.name }; Ascending = $true } | Select-Object -First 30)
+    $procArr = @($procList | Sort-Object @{ Expression = { $_.private_gib }; Descending = $true }, @{ Expression = { $_.identity }; Ascending = $true } | Select-Object -First 60)
+    return [pscustomobject]@{
+        time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        boot_id = $bootId
+        used_percent = $usedPercent
+        available_gib = [math]::Round($availableMb / 1024.0, 4)
+        physical_gib = [math]::Round($totalMb / 1024.0, 4)
+        commit_gib = $commitGb
+        commit_limit_gib = $commitLimitGb
+        commit_percent = $commitPct
+        paged_gib = $paged
+        nonpaged_gib = $nonpaged
+        standby_gib = $standby
+        cpu_percent = $cpuPct
+        process_count = $procs.Count
+        groups = $groupsArr
+        processes = $procArr
+    }
+}
+
+function Get-MemoryTrendRows {
+    # $Samples: boot-session samples in time order; $Field: 'groups' or 'processes'
+    param($Samples, [string]$Field)
+    $acc = [ordered]@{}
+    foreach ($s in $Samples) {
+        $items = $s.$Field
+        if ($null -eq $items) { continue }
+        foreach ($it in @($items)) {
+            if ($null -eq $it) { continue }
+            if ($Field -eq 'processes') { $key = [string]$it.identity } else { $key = ([string]$it.name).ToLowerInvariant() }
+            if (-not $acc.Contains($key)) { $acc[$key] = [System.Collections.Generic.List[object]]::new() }
+            $acc[$key].Add([pscustomobject]@{ sample = $s; item = $it })
+        }
+    }
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $alerts = [System.Collections.Generic.List[object]]::new()
+    foreach ($key in @($acc.Keys)) {
+        $seq = $acc[$key]
+        if ($seq.Count -lt 2) { continue }
+        $first = $seq[0]
+        $last = $seq[$seq.Count - 1]
+        $fg = [double]$first.item.private_gib
+        $lg = [double]$last.item.private_gib
+        $minG = $fg; $maxG = $fg
+        foreach ($x in $seq) {
+            $v = [double]$x.item.private_gib
+            if ($v -lt $minG) { $minG = $v }
+            if ($v -gt $maxG) { $maxG = $v }
+        }
+        $firstCount = 1
+        $lastCount = 1
+        if ($Field -eq 'groups') { $firstCount = [int]$first.item.count; $lastCount = [int]$last.item.count }
+        $row = [pscustomobject]@{
+            name = $key
+            samples = $seq.Count
+            first_gib = [math]::Round($fg, 4)
+            last_gib = [math]::Round($lg, 4)
+            delta_gib = [math]::Round($lg - $fg, 4)
+            min_gib = [math]::Round($minG, 4)
+            max_gib = [math]::Round($maxG, 4)
+            first_count = $firstCount
+            last_count = $lastCount
+        }
+        if ($Field -eq 'processes') {
+            $row | Add-Member -NotePropertyName identity -NotePropertyValue $key
+            $row | Add-Member -NotePropertyName pid -NotePropertyValue $last.item.pid
+            $row | Add-Member -NotePropertyName start -NotePropertyValue ([string]$last.item.start)
+        }
+        $rows.Add($row)
+        if ($Field -eq 'groups') {
+            $t1 = $null; $t2 = $null
+            try { $t1 = [datetimeoffset]::Parse([string]$first.sample.time).UtcDateTime } catch { $t1 = $null }
+            try { $t2 = [datetimeoffset]::Parse([string]$last.sample.time).UtcDateTime } catch { $t2 = $null }
+            if ($null -ne $t1 -and $null -ne $t2) {
+                $hours = ($t2 - $t1).TotalHours
+                if ($hours -ge 0.05) {
+                    $dh = [int]$last.item.handles - [int]$first.item.handles
+                    $dt = [int]$last.item.threads - [int]$first.item.threads
+                    if (($dh / $hours) -ge 1000.0) {
+                        $alerts.Add([pscustomobject]@{ type = 'HANDLE_GROWTH'; name = $key; message = ('+{0} handles over {1:0.00}h ({2:0}/h >= 1000/h)' -f $dh, $hours, ($dh / $hours)) })
+                    }
+                    if (($dt / $hours) -ge 100.0) {
+                        $alerts.Add([pscustomobject]@{ type = 'THREAD_GROWTH'; name = $key; message = ('+{0} threads over {1:0.00}h ({2:0}/h >= 100/h)' -f $dt, $hours, ($dt / $hours)) })
+                    }
+                }
+            }
+        }
+    }
+    $sorted = @($rows | Sort-Object @{ Expression = { $_.delta_gib }; Descending = $true }, @{ Expression = { $_.last_gib }; Descending = $true }, @{ Expression = { $_.name }; Ascending = $true })
+    return [pscustomobject]@{ rows = $sorted; alerts = $alerts.ToArray() }
+}
+
+function Invoke-MemoryTrend {
+    $samplesPath = [System.IO.Path]::Combine($MonitorDir, 'memory-samples.jsonl')
+    $statusPath = [System.IO.Path]::Combine($MonitorDir, 'memory-status.json')
+    $sample = Get-MemoryDetailSample
+    $records = Read-JsonlObjects -Path $samplesPath
+    $cutoffUtc = (Get-Date).ToUniversalTime().AddDays(-[double]$MemoryRetentionDays)
+    $kept = [System.Collections.Generic.List[object]]::new()
+    foreach ($rec in $records) {
+        $tval = $null
+        try { $tval = [datetimeoffset]::Parse([string]$rec.time).UtcDateTime } catch { $tval = $null }
+        if ($null -eq $tval -or $tval -ge $cutoffUtc) { $kept.Add($rec) }
+    }
+    $kept.Add($sample)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($rec in $kept) { $lines.Add(($rec | ConvertTo-Json -Depth 7 -Compress)) }
+    Write-TextFileAtomic -Path $samplesPath -Text (($lines -join "`n") + "`n") -Encoding $script:Utf8NoBom
+
+    # boot-session baseline: only samples of the same boot as the newest sample
+    $session = [System.Collections.Generic.List[object]]::new()
+    foreach ($rec in $kept) {
+        if ([string]$rec.boot_id -eq [string]$sample.boot_id) { $session.Add($rec) }
+    }
+    $groupRes = Get-MemoryTrendRows -Samples $session -Field 'groups'
+    $procRes = Get-MemoryTrendRows -Samples $session -Field 'processes'
+    $procTop = @($procRes.rows | Select-Object -First 20)
+
+    # high-memory (>= HighMemoryPercent) cause report
+    $hiCount = 0
+    $peak = $null
+    foreach ($s in $session) {
+        $u = [double]$s.used_percent
+        if ($u -ge $HighMemoryPercent) { $hiCount++ }
+        if ($null -eq $peak -or $u -gt [double]$peak.used_percent) { $peak = $s }
+    }
+    $peakGroups = [System.Collections.Generic.List[object]]::new()
+    if ($null -ne $peak -and $null -ne $peak.groups) {
+        foreach ($g in @($peak.groups | Select-Object -First 5)) {
+            $peakGroups.Add([pscustomobject]@{ name = $g.name; private_gib = [double]$g.private_gib; count = [int]$g.count })
+        }
+    }
+    $hiPct = 0.0
+    if ($session.Count -gt 0) { $hiPct = [math]::Round(100.0 * $hiCount / $session.Count, 2) }
+    $peakPct = 0.0
+    $peakTime = $null
+    if ($null -ne $peak) { $peakPct = [double]$peak.used_percent; $peakTime = $peak.time }
+    $highMemory = [pscustomobject]@{
+        threshold_percent = [double]$HighMemoryPercent
+        count = $hiCount
+        percent_of_samples = $hiPct
+        peak_time = $peakTime
+        peak_used_percent = $peakPct
+        peak_top_groups = $peakGroups.ToArray()
+    }
+    $allAlerts = [System.Collections.Generic.List[object]]::new()
+    foreach ($a in @($groupRes.alerts)) { $allAlerts.Add($a) }
+    $analysis = [pscustomobject]@{
+        boot_id = $sample.boot_id
+        sample_count = $session.Count
+        first_time = $(if ($session.Count -gt 0) { $session[0].time } else { $null })
+        last_time = $(if ($session.Count -gt 0) { $session[$session.Count - 1].time } else { $null })
+        last_used_percent = [double]$sample.used_percent
+        last_commit_percent = $(if ($null -ne $sample.commit_percent) { [double]$sample.commit_percent } else { 0.0 })
+        groups = $groupRes.rows
+        processes = $procTop
+        alerts = $allAlerts.ToArray()
+        high_memory = $highMemory
+        read_only = $true
+    }
+    $status = [pscustomobject]@{
+        time = $sample.time; boot_id = $sample.boot_id; status = 'OK'; sample_count = $session.Count
+        used_percent = [double]$sample.used_percent; commit_percent = $sample.commit_percent
+        process_count = [int]$sample.process_count; alerts = $allAlerts.Count
+    }
+    Write-TextFileAtomic -Path $statusPath -Text ($status | ConvertTo-Json -Depth 4) -Encoding $script:Utf8NoBom
+
+    if ($Json) {
+        $payload = [pscustomobject]@{
+            sample = [pscustomobject]@{ added = 1; boot_id = $sample.boot_id; time = $sample.time; used_percent = [double]$sample.used_percent; process_count = [int]$sample.process_count }
+            analysis = $analysis
+        }
+        Write-Output ($payload | ConvertTo-Json -Depth 7)
+        return
+    }
+    if ($Quiet) { return }
+
+    $out = [System.Collections.Generic.List[string]]::new()
+    $bootShort = ([string]$sample.boot_id)
+    if ($bootShort.Length -gt 19) { $bootShort = $bootShort.Substring(0, 19) }
+    $out.Add(('=== win-sweep MemoryTrend [boot {0}] samples {1} · {2} -> {3} ===' -f $bootShort, $session.Count, $analysis.first_time, $analysis.last_time))
+    $out.Add(('RAM: last {0:0.0}% · commit {1:0.0}% · samples >= {2:0}%: {3} ({4:0.0}%)' -f [double]$sample.used_percent, [double]$analysis.last_commit_percent, [double]$HighMemoryPercent, $hiCount, $hiPct))
+    $out.Add('')
+    $out.Add('===== GROUP MEMORY TREND (current boot session) =====')
+    $out.Add(('{0,-18} {1,7} {2,9} {3,9} {4,9} {5,8} {6,8} {7,10} {8,9}' -f 'Name', 'Samples', 'FirstGiB', 'LastGiB', 'DeltaGiB', 'MinGiB', 'MaxGiB', 'FirstCount', 'LastCount'))
+    foreach ($g in $groupRes.rows) {
+        $out.Add(('{0,-18} {1,7} {2,9:0.0000} {3,9:0.0000} {4,9:+0.0000;-0.0000} {5,8:0.0000} {6,8:0.0000} {7,10} {8,9}' -f $g.name, $g.samples, $g.first_gib, $g.last_gib, $g.delta_gib, $g.min_gib, $g.max_gib, $g.first_count, $g.last_count))
+    }
+    if (@($groupRes.rows).Count -eq 0) { $out.Add('  (no group has two samples in this boot session yet)') }
+    if ($procTop.Count -gt 0) {
+        $out.Add('')
+        $out.Add('===== PROCESS IDENTITY TREND (pid + start time) =====')
+        foreach ($p in $procTop) {
+            $out.Add(('  {0,-16} pid {1,6} samples {2,3}  {3:0.000} -> {4:0.000} GiB ({5:+0.000;-0.000})' -f $p.name, $p.pid, $p.samples, $p.first_gib, $p.last_gib, $p.delta_gib))
+        }
+    }
+    if ($allAlerts.Count -gt 0) {
+        $out.Add('')
+        foreach ($a in $allAlerts) { $out.Add(('  ! {0}: {1} - {2}' -f $a.type, $a.name, $a.message)) }
+    }
+    if ($peakGroups.Count -gt 0) {
+        $out.Add('')
+        $out.Add(('===== HIGH-MEMORY CAUSE (peak {0:0.0}% at {1}) =====' -f $peakPct, $peakTime))
+        foreach ($g in $peakGroups) { $out.Add(('  {0,-18} private {1:0.00} GiB  ({2} procs)' -f $g.name, $g.private_gib, $g.count)) }
+    }
+    if ($hiCount -gt 0) { $out.Add('  -> Mem Reduct trims working sets; commit and private bytes stay. Fix the process group above, not the counter.') }
+    if ($session.Count -lt 2) { $out.Add('  -> Only one sample in this boot session - trend needs at least two samples (5-minute cadence recommended).') }
+    $out.Add('Read-only: no process is terminated and no memory is forcibly cleaned.')
+    Write-Output ($out -join "`n")
+}
+
+function Invoke-Orphans {
+    $procs = @(Get-CimInstance -ClassName Win32_Process -Property Name,ProcessId,ParentProcessId,CreationDate,PrivatePageCount -ErrorAction Stop)
+    $pidSet = @{}
+    foreach ($p in $procs) { $pidSet[[int]$p.ProcessId] = $true }
+    $orphans = [System.Collections.Generic.List[object]]::new()
+    $stockfish = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in $procs) {
+        $procId = [int]$p.ProcessId
+        $ppid = [int]$p.ParentProcessId
+        if ($ppid -le 0 -or $ppid -eq $procId) { continue }
+        if ($pidSet.ContainsKey($ppid)) { continue }
+        $name = [string]$p.Name
+        $priv = 0.0
+        try { $priv = [double]$p.PrivatePageCount } catch { $priv = 0.0 }
+        $prio = 'NORMAL'
+        if ($name.ToLowerInvariant().StartsWith('stockfish')) { $prio = 'HIGH' }
+        $start = ''
+        try { if ($null -ne $p.CreationDate) { $start = $p.CreationDate.ToUniversalTime().ToString('o') } } catch { }
+        $row = [pscustomobject]@{ pid = $procId; ppid = $ppid; name = $name; start = $start; private_mib = [math]::Round($priv / 1MB, 1); priority = $prio }
+        $orphans.Add($row)
+        if ($prio -eq 'HIGH') { $stockfish.Add($row) }
+    }
+    $sortedOrphans = @($orphans | Sort-Object @{ Expression = { if ($_.priority -eq 'HIGH') { 0 } else { 1 } }; Ascending = $true }, @{ Expression = { $_.private_mib }; Descending = $true }, @{ Expression = { $_.pid }; Ascending = $true })
+    $result = [pscustomobject]@{
+        processes_scanned = $procs.Count
+        orphans = $sortedOrphans
+        stockfish_flagged = $stockfish.ToArray()
+        report_only = $true
+        note = 'Report only - no process is terminated. Windows reuses PIDs; confirm start times before acting.'
+    }
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 5); return }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add(('=== win-sweep Orphans (report only) === scanned {0} processes · orphans {1} · stockfish flagged {2}' -f $procs.Count, $sortedOrphans.Count, $stockfish.Count))
+    foreach ($o in $sortedOrphans) {
+        $lines.Add(('  [{0}] {1} pid {2} (dead parent {3}) · private {4:0.0} MiB · started {5}' -f $o.priority, $o.name, $o.pid, $o.ppid, [double]$o.private_mib, $o.start))
+    }
+    if ($sortedOrphans.Count -eq 0) { $lines.Add('  no orphan processes found.') }
+    $lines.Add('Report only: win-sweep never kills processes (AutoTerminate=false). Close them yourself if you agree.')
+    Write-Output ($lines -join "`n")
+}
+
+# --- ArchiveVerify (Drive ZIP/SHA-256 round-trip, read-only) ----------------
+
+function Invoke-ArchiveVerify {
+    $checks = [System.Collections.Generic.List[object]]::new()
+    $addCheck = {
+        param([string]$Name, $Ok, [string]$Detail)
+        $st = 'INFO'
+        if ($null -ne $Ok) { if ([bool]$Ok) { $st = 'PASS' } else { $st = 'FAIL' } }
+        $checks.Add([pscustomobject]@{ name = $Name; status = $st; detail = $Detail })
+    }
+    $bundle = $ArchiveDir
+    if (-not [string]::IsNullOrWhiteSpace($bundle)) { try { $bundle = Get-FullPath $bundle } catch { } }
+    if ([string]::IsNullOrWhiteSpace($bundle) -or -not (Test-Path -LiteralPath $bundle -PathType Container)) {
+        & $addCheck 'BUNDLE' $false ('bundle directory not found: ' + $bundle)
+        return [pscustomobject]@{ ok = $false; bundle = $bundle; drive_dir = $null; checks = $checks.ToArray(); summary = 'ARCHIVE_VERIFY: FAIL'; files_verified = 0; drive_ok = $null; read_only = $true }
+    }
+
+    $archives = @(Get-ChildItem -LiteralPath $bundle -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.zip' -or $_.Name.ToLowerInvariant().EndsWith('.tar.gz') } | Sort-Object Name)
+    $archiveNames = @($archives | ForEach-Object { $_.Name })
+    & $addCheck 'ARCHIVE_PRESENT' ($archives.Count -ge 1) ($(if ($archiveNames.Count -gt 0) { $archiveNames -join ', ' } else { 'no *.zip / *.tar.gz archive in bundle' }))
+
+    $shaTxt = [System.IO.Path]::Combine($bundle, 'SHA256.txt')
+    $manifestCsv = [System.IO.Path]::Combine($bundle, 'FileManifest-SHA256.csv')
+    $hasSha = Test-Path -LiteralPath $shaTxt -PathType Leaf
+    $hasManifest = Test-Path -LiteralPath $manifestCsv -PathType Leaf
+    & $addCheck 'SHA256.txt' $hasSha ('SHA256.txt present' )
+    & $addCheck 'FileManifest-SHA256.csv' $hasManifest ('manifest present')
+    $archivedPathsTxt = [System.IO.Path]::Combine($bundle, 'ArchivedPaths.txt')
+    if (Test-Path -LiteralPath $archivedPathsTxt -PathType Leaf) { & $addCheck 'ArchivedPaths.txt' $true 'present' }
+    else { & $addCheck 'ArchivedPaths.txt' $null 'optional file missing' }
+
+    $expected = @{}
+    if ($hasSha) {
+        $badLines = [System.Collections.Generic.List[string]]::new()
+        foreach ($line in @(Get-Content -LiteralPath $shaTxt -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+            $s = ([string]$line).Trim()
+            if ($s.Length -eq 0) { continue }
+            $parts = ($s -replace '\*', ' ') -split '\s+', 2
+            if ($parts.Count -eq 2 -and $parts[0] -match '^[0-9A-Fa-f]{64}$') {
+                $expected[$parts[1].Trim()] = $parts[0].ToUpperInvariant()
+            } else {
+                $badLines.Add($s)
+            }
+        }
+        & $addCheck 'SHA256_TXT_FORMAT' ($badLines.Count -eq 0) ($(if ($badLines.Count -eq 0) { "every line is '<64-hex>  <filename>'" } else { 'malformed lines: ' + (($badLines | Select-Object -First 2) -join ' | ') }))
+        $listedMissing = @($expected.Keys | Where-Object { -not (Test-Path -LiteralPath ([System.IO.Path]::Combine($bundle, $_)) -PathType Leaf) })
+        & $addCheck 'SHA256_TXT_FILES' ($listedMissing.Count -eq 0) ($(if ($listedMissing.Count -eq 0) { 'all listed files exist' } else { 'listed but missing: ' + (($listedMissing | Select-Object -First 3) -join ', ') }))
+    }
+
+    $manifest = @()
+    if ($hasManifest) {
+        $manifestRaw = @(Get-Content -LiteralPath $manifestCsv -Encoding UTF8 -ErrorAction SilentlyContinue)
+        if ($manifestRaw.Count -gt 0) {
+            $parsed = @($manifestRaw | ConvertFrom-Csv)
+            $manifest = @($parsed | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.RelativePath) })
+        }
+    }
+    $manifestFiles = @{}
+    foreach ($m in $manifest) {
+        $kind = [string]$m.Kind
+        if ($kind.ToLowerInvariant() -eq 'directory') { continue }
+        $rel = ([string]$m.RelativePath).Trim().Replace('\', '/')
+        $manifestFiles[$rel] = $m
+    }
+
+    $filesVerified = 0
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    foreach ($arc in $archives) {
+        $base = $arc.Name
+        $actualHash = ''
+        try { $actualHash = (Get-FileHash -LiteralPath $arc.FullName -Algorithm SHA256).Hash.ToUpperInvariant() } catch { $actualHash = '' }
+        $wantHash = $null
+        if ($expected.ContainsKey($base)) { $wantHash = [string]$expected[$base] }
+        $arcOk = ($null -ne $wantHash -and $wantHash -eq $actualHash)
+        & $addCheck ('ARCHIVE_SHA256[' + $base + ']') $arcOk ('sha256 ' + $actualHash + $(if ($null -ne $wantHash) { ' vs SHA256.txt ' + $wantHash } else { ' (not listed in SHA256.txt)' }))
+
+        $memberHash = @{}
+        $memberSize = @{}
+        if ($base.ToLowerInvariant().EndsWith('.zip')) {
+            try {
+                $zip = [System.IO.Compression.ZipFile]::OpenRead($arc.FullName)
+            } catch {
+                & $addCheck ('ZIP_OPEN[' + $base + ']') $false ('cannot open zip: ' + $_.Exception.Message)
+                $zip = $null
+            }
+            if ($null -ne $zip) {
+                try {
+                    $entryCount = 0
+                    foreach ($en in $zip.Entries) {
+                        if ([string]::IsNullOrEmpty($en.Name)) { continue }   # directory entry
+                        $rel = $en.FullName.Replace('\', '/')
+                        $entryCount++
+                        $stream = $en.Open()
+                        try {
+                            $sha = [System.Security.Cryptography.SHA256]::Create()
+                            try {
+                                $hashBytes = $sha.ComputeHash($stream)
+                                $hex = ([System.BitConverter]::ToString($hashBytes) -replace '-', '')
+                            } finally { $sha.Dispose() }
+                        } finally { $stream.Dispose() }
+                        $memberHash[$rel] = $hex
+                        $memberSize[$rel] = [long]$en.Length
+                    }
+                    & $addCheck ('ZIP_OPEN[' + $base + ']') $true ('zip opened; ' + $entryCount + ' file entries hashed')
+                } catch {
+                    & $addCheck ('ZIP_OPEN[' + $base + ']') $false ('zip read failed: ' + $_.Exception.Message)
+                } finally {
+                    $zip.Dispose()
+                }
+            }
+            if ($hasManifest -and $memberHash.Count -gt 0) {
+                $missing = [System.Collections.Generic.List[string]]::new()
+                $mismatched = [System.Collections.Generic.List[string]]::new()
+                $sizeBad = [System.Collections.Generic.List[string]]::new()
+                foreach ($rel in @($manifestFiles.Keys)) {
+                    if (-not $memberHash.ContainsKey($rel)) { $missing.Add($rel); continue }
+                    $m = $manifestFiles[$rel]
+                    $mSha = ([string]$m.SHA256).Trim().ToUpperInvariant()
+                    if (-not [string]::IsNullOrEmpty($mSha) -and $memberHash[$rel] -ne $mSha) { $mismatched.Add($rel) }
+                    $mBytes = 0L
+                    try { $mBytes = [long]$m.Bytes } catch { $mBytes = 0L }
+                    if ($mBytes -gt 0 -and $memberSize[$rel] -ne $mBytes) { $sizeBad.Add($rel) }
+                }
+                $extra = [System.Collections.Generic.List[string]]::new()
+                foreach ($rel in @($memberHash.Keys)) { if (-not $manifestFiles.ContainsKey($rel)) { $extra.Add($rel) } }
+                & $addCheck ('MANIFEST_FILES[' + $base + ']') ($missing.Count -eq 0) ('{0} manifest files, missing {1}{2}' -f $manifestFiles.Count, $missing.Count, $(if ($missing.Count -gt 0) { ': ' + (($missing | Select-Object -First 3) -join ', ') } else { '' }))
+                & $addCheck ('SHA256_ROUNDTRIP[' + $base + ']') ($mismatched.Count -eq 0) ('mismatched {0}{1}' -f $mismatched.Count, $(if ($mismatched.Count -gt 0) { ': ' + (($mismatched | Select-Object -First 3) -join ', ') } else { ' (every file hash matches the manifest)' }))
+                & $addCheck ('BYTES_ROUNDTRIP[' + $base + ']') ($sizeBad.Count -eq 0) ('size mismatches {0}' -f $sizeBad.Count)
+                & $addCheck ('MANIFEST_EXTRA[' + $base + ']') ($extra.Count -eq 0) ('extra members not in manifest: {0}' -f $extra.Count)
+                $filesVerified += ($manifestFiles.Count - $missing.Count)
+            }
+        } else {
+            $tarCmd = Get-Command -Name 'tar.exe' -ErrorAction SilentlyContinue
+            if ($null -ne $tarCmd) {
+                $names = @(& tar.exe -tzf $arc.FullName 2>$null)
+                & $addCheck ('TAR_MEMBERS[' + $base + ']') $null ('{0} entries listed (tar.gz: archive hash verified; member hashes are checked by cleaner_core.py archive-verify)' -f $names.Count)
+            } else {
+                & $addCheck ('TAR_MEMBERS[' + $base + ']') $null 'tar.exe unavailable - tar.gz archive hash only'
+            }
+        }
+    }
+
+    $driveOk = $null
+    if (-not [string]::IsNullOrWhiteSpace($DriveDir)) {
+        $drive = $DriveDir
+        try { $drive = Get-FullPath $drive } catch { }
+        if (-not (Test-Path -LiteralPath $drive -PathType Container)) {
+            $driveOk = $false
+            & $addCheck 'DRIVE_COPY' $false ('drive directory not found: ' + $drive)
+        } else {
+            $mismatches = [System.Collections.Generic.List[string]]::new()
+            $compared = 0
+            $bundleLen = $bundle.TrimEnd('\').Length
+            foreach ($f in @(Get-ChildItem -LiteralPath $bundle -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+                $rel = $f.FullName.Substring($bundleLen + 1).Replace('\', '/')
+                $other = [System.IO.Path]::Combine($drive, $rel.Replace('/', '\'))
+                if (-not (Test-Path -LiteralPath $other -PathType Leaf)) { $mismatches.Add('missing in drive: ' + $rel); continue }
+                $otherItem = Get-Item -LiteralPath $other -Force
+                if ([long]$otherItem.Length -ne [long]$f.Length) { $mismatches.Add('size mismatch: ' + $rel); continue }
+                $h1 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+                $h2 = (Get-FileHash -LiteralPath $other -Algorithm SHA256).Hash
+                if ($h1 -ne $h2) { $mismatches.Add('hash mismatch: ' + $rel); continue }
+                $compared++
+            }
+            $driveOk = ($mismatches.Count -eq 0)
+            & $addCheck 'DRIVE_COPY' $driveOk ('{0} files identical{1}' -f $compared, $(if ($mismatches.Count -gt 0) { '; ' + $mismatches.Count + ' problems: ' + (($mismatches | Select-Object -First 3) -join ', ') } else { ' in ' + $drive }))
+        }
+    }
+
+    $ok = $true
+    foreach ($c in $checks) { if ($c.status -eq 'FAIL') { $ok = $false } }
+    $result = [pscustomobject]@{
+        ok = $ok
+        bundle = $bundle
+        drive_dir = $(if ([string]::IsNullOrWhiteSpace($DriveDir)) { $null } else { $DriveDir })
+        checks = $checks.ToArray()
+        summary = $(if ($ok) { 'ARCHIVE_VERIFY: PASS' } else { 'ARCHIVE_VERIFY: FAIL' })
+        files_verified = $filesVerified
+        drive_ok = $driveOk
+        read_only = $true
+    }
+    return $result
+}
+
+function Get-ArchiveVerifyReportText {
+    param($Result)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add(('=== win-sweep ArchiveVerify (read-only) === ' + [string]$Result.bundle))
+    foreach ($c in @($Result.checks)) { $lines.Add(('[{0}] {1} · {2}' -f $c.status, $c.name, $c.detail)) }
+    $lines.Add(('Files verified inside archives: {0}' -f $Result.files_verified))
+    if ($null -ne $Result.drive_ok) { $lines.Add(('DRIVE_COPY: ' + $(if ($Result.drive_ok) { 'PASS' } else { 'FAIL' }))) }
+    $lines.Add([string]$Result.summary)
+    $lines.Add('No files were modified or deleted (read-only).')
+    return ($lines -join "`n")
+}
+
+# --- hidden scheduled-task wrapper (opt-in only, never auto-registered) -----
+
+function Get-WinSweepTaskPlan {
+    param([string]$TaskName, [string]$ModeName, [string]$Trigger)
+    $scriptPath = $PSCommandPath
+    $rootDir = Split-Path -Parent $scriptPath
+    $vbs = [System.IO.Path]::Combine($rootDir, 'scripts\hidden-run.vbs')
+    $wscript = [System.IO.Path]::Combine($env:SystemRoot, 'System32\wscript.exe')
+    $arguments = ('//B //NoLogo "{0}" {1} -Quiet' -f $vbs, $ModeName)
+    $schtasks = ('schtasks /Create /TN "{0}" /TR "{1} {2}" /SC {3} /F' -f $TaskName, $wscript, $arguments, $Trigger)
+    return [pscustomobject]@{
+        TaskName = $TaskName; Mode = $ModeName; Trigger = $Trigger
+        WScript = $wscript; Arguments = $arguments; Launcher = $vbs
+        Schtasks = $schtasks; LogDir = $MonitorDir
+    }
+}
+
+function Show-WinSweepTaskPlan {
+    param($Plan, [string]$TriggerText, [string]$UninstallLine)
+    Write-Output ('Task plan (opt-in; nothing is registered unless you run -InstallTask without -WhatIf):')
+    Write-Output ('  TaskName : ' + $Plan.TaskName)
+    Write-Output ('  Trigger  : ' + $TriggerText)
+    Write-Output ('  Action   : wscript.exe ' + $Plan.Arguments + '   (hidden - scripts\hidden-run.vbs)')
+    Write-Output ('  Settings : DisallowStartIfOnBatteries, StopIfGoingOnBatteries, StartWhenAvailable, WakeToRun=false, MultipleInstances=IgnoreNew, ExecutionTimeLimit=PT15M')
+    Write-Output ('  Logs     : ' + $Plan.LogDir)
+    Write-Output ('  schtasks : ' + $Plan.Schtasks)
+    Write-Output ('  Uninstall: ' + $UninstallLine)
+}
+
+function Install-WinSweepTask {
+    param([string]$TaskName, [string]$ModeName, [string]$TriggerText, [string]$ScheduleKind)
+    $plan = Get-WinSweepTaskPlan -TaskName $TaskName -ModeName $ModeName -Trigger $ScheduleKind
+    $uninstallLine = ('powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode ' + $ModeName + ' -UninstallTask   (or: schtasks /Delete /TN "' + $TaskName + '" /F)')
+    if ($WhatIfPreference) {
+        Show-WinSweepTaskPlan -Plan $plan -TriggerText $TriggerText -UninstallLine $uninstallLine
+        return
+    }
+    if (-not (Test-Path -LiteralPath $plan.Launcher -PathType Leaf)) {
+        throw ('hidden launcher not found: ' + $plan.Launcher)
+    }
+    $action = New-ScheduledTaskAction -Execute $plan.WScript -Argument $plan.Arguments -WorkingDirectory (Split-Path -Parent $PSCommandPath)
+    if ($ScheduleKind -eq 'MINUTE5') {
+        $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    } else {
+        $trigger = New-ScheduledTaskTrigger -Daily -At '12:00'
+    }
+    $settings = New-ScheduledTaskSettingsSet -DisallowStartIfOnBatteries -StopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+    Write-Output ('Registered scheduled task: ' + $TaskName + ' (' + $TriggerText + ')')
+    Write-Output ('  Action   : wscript.exe ' + $plan.Arguments)
+    Write-Output ('  Logs     : ' + $plan.LogDir)
+    Write-Output ('  Uninstall: ' + $uninstallLine)
+}
+
+function Uninstall-WinSweepTask {
+    param([string]$TaskName, [string]$ModeName)
+    $removed = $false
+    try {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+        $removed = $true
+    } catch {
+        $removed = $false
+    }
+    if ($removed) { Write-Output ('Removed scheduled task: ' + $TaskName) }
+    else { Write-Output ('No scheduled task named ' + $TaskName + ' found (nothing to remove).') }
+    Write-Output ('Uninstall line: schtasks /Delete /TN "' + $TaskName + '" /F')
+}
+
+function Invoke-StorageMonitorMode {
+    if ($UninstallTask) { Uninstall-WinSweepTask -TaskName 'WinSweep-StorageMonitor' -ModeName 'StorageMonitor'; return }
+    if ($InstallTask) { Install-WinSweepTask -TaskName 'WinSweep-StorageMonitor' -ModeName 'StorageMonitor' -TriggerText 'daily 12:00' -ScheduleKind 'DAILY'; return }
+    Invoke-StorageMonitor
+}
+
+function Invoke-MemoryTrendMode {
+    if ($UninstallTask) { Uninstall-WinSweepTask -TaskName 'WinSweep-MemoryTrend' -ModeName 'MemoryTrend'; return }
+    if ($InstallTask) { Install-WinSweepTask -TaskName 'WinSweep-MemoryTrend' -ModeName 'MemoryTrend' -TriggerText 'every 5 minutes' -ScheduleKind 'MINUTE5'; return }
+    Invoke-MemoryTrend
+}
+
+function Invoke-ArchiveVerifyMode {
+    if ([string]::IsNullOrWhiteSpace($ArchiveDir)) { throw '-Mode ArchiveVerify requires -ArchiveDir <bundle folder>.' }
+    $res = Invoke-ArchiveVerify
+    if ($Json) { Write-Output ($res | ConvertTo-Json -Depth 5) }
+    else { Write-Output (Get-ArchiveVerifyReportText -Result $res) }
+    if (-not $res.ok) { exit 2 }
+}
+
+
+# ---------------------------------------------------------------------------
 # 8. Mode dispatch
 # ---------------------------------------------------------------------------
 function Invoke-StatusMode {
@@ -1750,6 +2753,9 @@ function Invoke-WatchMode {
 $SnapshotDir = Get-FullPath $SnapshotDir
 $AuditDir = Get-FullPath $AuditDir
 if (-not [string]::IsNullOrEmpty($QuarantineDir)) { $QuarantineDir = Get-FullPath $QuarantineDir }
+if ([string]::IsNullOrWhiteSpace($MonitorDir)) { $MonitorDir = Join-Path $env:LOCALAPPDATA 'WinSweep\monitor' }
+$MonitorDir = Get-FullPath $MonitorDir
+if (-not [string]::IsNullOrWhiteSpace($ArchiveDir)) { $ArchiveDir = Get-FullPath $ArchiveDir }
 
 switch ($Mode) {
     'Status'      { Invoke-StatusMode }
@@ -1758,4 +2764,9 @@ switch ($Mode) {
     'Clean'       { Invoke-CleanMode }
     'Watch'       { Invoke-WatchMode }
     'GenCommands' { Invoke-GenCommandsMode }
+    'StorageMonitor' { Invoke-StorageMonitorMode }
+    'MemoryTrend'    { Invoke-MemoryTrendMode }
+    'Orphans'        { Invoke-Orphans }
+    'ArchiveVerify'  { Invoke-ArchiveVerifyMode }
+    'TempDryRun'     { Invoke-TempDryRun }
 }
