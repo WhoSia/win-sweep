@@ -129,7 +129,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'AgentSessions', 'ClaudeProjects')]
+    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'TempClean', 'Hygiene', 'RepoAudit', 'AgentSessions', 'ClaudeProjects')]
     [string]$Mode = 'Status',
 
     [string[]]$Roots = @($env:USERPROFILE),
@@ -185,7 +185,14 @@ param(
     [double]$VSTempWarnGiB = 0.5,
     [switch]$Quiet,
     [switch]$InstallTask,
-    [switch]$UninstallTask
+    [switch]$UninstallTask,
+
+    [switch]$EmitScheduledTaskScript,
+    [string]$SpotifyPrefsPath = '',
+    [string]$DocumentsRoot = '',
+    [string[]]$ProtectedRepo = @('K-PoF RnE'),
+    [double]$BraveMaxGB = 5.0,
+    [double]$VSHygieneGiB = 2.0
 )
 
 Set-StrictMode -Version Latest
@@ -2719,6 +2726,177 @@ function Invoke-TempDryRun {
     Write-Output ($lines -join "`n")
 }
 
+# --- v0.4 TempClean (dry-run default; -Apply recycles safe candidates) ------
+
+function Get-TempCleanTarget {
+    param([string]$Name, [bool]$IsDir, [bool]$VsInstallerExtract)
+    $nl = $Name.ToLowerInvariant()
+    if ($VsInstallerExtract -or ($IsDir -and $nl -eq 'vs')) { return 'VS_INSTALLER' }
+    if ($nl.StartsWith('pytest-of-')) { return 'PYTEST_OF' }
+    if ($nl.StartsWith('vscode-stable-user-')) { return 'VSCODE_STABLE_USER' }
+    if ($nl.StartsWith('pip-') -or $nl.StartsWith('npm-')) { return 'PIP_NPM' }
+    if ((-not $IsDir) -and ($nl.EndsWith('.tmp') -or $nl.EndsWith('.node'))) { return 'TMP_NODE' }
+    return 'OTHER'
+}
+
+function Get-TempExtraProtection {
+    param([string]$Name)
+    if ($Name -match '(?i)(claude|pickle)') { return 'PROTECTED_AGENT' }
+    if ($Name -match '(?i)(^ssh-|^ssh$|ssh-agent)') { return 'PROTECTED_SSH' }
+    if ($Name -match '(?i)(\.sock$|^sock|socket)') { return 'PROTECTED_SOCKET' }
+    if ($Name -match '(?i)(^|[-_.])(auth|authn|token|credential|credentials|secret|passwd|password|session)([-_.0-9]|$)') { return 'PROTECTED_AUTH' }
+    return ''
+}
+
+function Test-TempPathWithin {
+    param([string]$Path, [string]$Root)
+    if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
+    try {
+        $p = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+        $r = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+    } catch { return $false }
+    if ($p.Equals($r, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return $p.StartsWith(($r + '\'), [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Invoke-TempClean {
+    # WH11: one locked file must never abort the sweep - keep ErrorActionPreference Continue
+    # in this function, catch per item, and check $LASTEXITCODE for native calls.
+    $ErrorActionPreference = 'Continue'
+    $root = $TempRoot
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = $env:TEMP }
+    $rootFull = $root
+    try { $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\') } catch { }
+    $requestedAge = [double]$MinTempAgeHours
+    $minAgeH = $requestedAge
+    $clamped = $false
+    if ($minAgeH -lt 1.0) { $minAgeH = 1.0; $clamped = $true }
+    $permanentEff = $false
+    if ($Permanent) {
+        if (-not ($Apply -and $Force)) { throw 'Permanent delete requires both -Apply and -Force. The default is a Recycle Bin move.' }
+        if (-not $WhatIfPreference) {
+            $answer = Read-Host 'Type DELETE to confirm permanent TempClean deletion'
+            if ($answer -cne 'DELETE') { throw 'Permanent delete cancelled.' }
+        }
+        $permanentEff = $true
+    }
+    $isDry = $true
+    if ($Apply -and (-not $WhatIfPreference)) { $isDry = $false }
+    if ((-not $isDry) -and ($null -ne (Get-ProtectedReason -Path $rootFull))) {
+        throw ('refusing to clean a protected Temp root: ' + $rootFull)
+    }
+    $nowUtc = [DateTime]::UtcNow
+    $items = Get-TempRootItems -RootFull $rootFull -MinAgeH $minAgeH -LockFreshM 60.0
+    $cmdLines = $null
+    if ($items.Count -gt 0) { $cmdLines = Get-ActiveProcessCommandLines }
+    foreach ($it in $items) {
+        $targetVal = Get-TempCleanTarget -Name ([string]$it.name) -IsDir ([string]$it.kind -eq 'dir') -VsInstallerExtract ([bool]$it.vs_installer_extract)
+        $it | Add-Member -NotePropertyName target -NotePropertyValue $targetVal -Force
+        $it | Add-Member -NotePropertyName status -NotePropertyValue 'planned' -Force
+        if ($it.class -eq 'CANDIDATE') {
+            $prot = Get-TempExtraProtection -Name ([string]$it.name)
+            if ($prot) { $it.class = $prot }
+            elseif (Test-PathInUse -Path ([string]$it.path) -CommandLines $cmdLines) { $it.class = 'ACTIVE_PROCESS' }
+        }
+    }
+    $prio = @{ 'VS_INSTALLER' = 0; 'PYTEST_OF' = 1; 'VSCODE_STABLE_USER' = 2; 'PIP_NPM' = 3; 'TMP_NODE' = 4; 'OTHER' = 5 }
+    $candList = [System.Collections.Generic.List[object]]::new()
+    $otherList = [System.Collections.Generic.List[object]]::new()
+    foreach ($it in $items) {
+        if ($it.class -eq 'CANDIDATE') { $candList.Add($it) } else { $otherList.Add($it) }
+    }
+    $candArr = @($candList.ToArray() | Sort-Object @{ Expression = { $prio[[string]$_.target] }; Ascending = $true }, @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.name }; Ascending = $true })
+    $otherArr = @($otherList.ToArray() | Sort-Object @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.name }; Ascending = $true })
+    $targetRows = [System.Collections.Generic.List[object]]::new()
+    foreach ($tn in @('VS_INSTALLER', 'PYTEST_OF', 'VSCODE_STABLE_USER', 'PIP_NPM', 'TMP_NODE', 'OTHER')) {
+        $cnt = 0
+        $b = [long]0
+        foreach ($c in $candArr) { if ([string]$c.target -eq $tn) { $cnt++; $b += [long]$c.bytes } }
+        if ($cnt -gt 0) { $targetRows.Add([pscustomobject]@{ target = $tn; count = $cnt; bytes = $b }) }
+    }
+    $candBytes = [long]0
+    foreach ($c in $candArr) { $candBytes += [long]$c.bytes }
+    $protCount = 0
+    $activeCount = 0
+    foreach ($o in $otherArr) {
+        if (([string]$o.class).StartsWith('PROTECTED')) { $protCount++ }
+        if ([string]$o.class -eq 'ACTIVE_PROCESS') { $activeCount++ }
+    }
+    $noteTxt = 'DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).'
+    $result = [pscustomobject]@{
+        mode = 'TempClean'; temp_root = $rootFull; min_age_hours = [double]$minAgeH
+        min_age_requested = [double]$requestedAge; min_age_clamped = [bool]$clamped
+        scanned_at = $nowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        dry_run = [bool]$isDry; applied = $false; permanent = [bool]$permanentEff
+        items = @($candArr + $otherArr); candidates = $candArr; targets = $targetRows.ToArray()
+        candidate_count = $candArr.Count; candidate_bytes = $candBytes; protected_count = $protCount
+        active_count = $activeCount; deleted_count = 0; deleted_bytes = [long]0; locked_count = 0; failed_count = 0
+        errors = @(); note = $noteTxt
+    }
+    if (-not $isDry) {
+        $errs = [System.Collections.Generic.List[string]]::new()
+        foreach ($c in $candArr) {
+            $cpath = [string]$c.path
+            if (-not (Test-TempPathWithin -Path $cpath -Root $rootFull)) {
+                $c.status = 'refused'
+                $errs.Add('REFUSED: ' + $cpath)
+                Write-AuditEntry -Action 'tempclean' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status 'refused' -Reason 'OUTSIDE_TEMP_ROOT'
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $cpath)) { $c.status = 'missing'; continue }
+            try {
+                if ($permanentEff) {
+                    Remove-Item -LiteralPath $cpath -Recurse -Force -ErrorAction Stop
+                    $c.status = 'deleted_permanent'
+                } else {
+                    [void](Send-ToRecycleBin -Path $cpath)
+                    $c.status = 'recycled'
+                }
+                $result.deleted_count = [int]$result.deleted_count + 1
+                $result.deleted_bytes = [long]$result.deleted_bytes + [long]$c.bytes
+                Write-AuditEntry -Action 'tempclean' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status ([string]$c.status) -Reason 'TEMP_CLEAN'
+            } catch {
+                $msg = $_.Exception.Message
+                $statusVal = 'failed'
+                if ($msg -match '(?i)(being used|in use|locked|denied|사용 중|액세스)') { $statusVal = 'locked' }
+                $c.status = $statusVal
+                $c | Add-Member -NotePropertyName reason -NotePropertyValue $msg -Force
+                if ($statusVal -eq 'locked') { $result.locked_count = [int]$result.locked_count + 1 } else { $result.failed_count = [int]$result.failed_count + 1 }
+                $errs.Add($cpath + ': ' + $msg)
+                Write-AuditEntry -Action 'tempclean' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status $statusVal -Reason $msg
+            }
+        }
+        $result.applied = $true
+        $result.dry_run = $false
+        if ($permanentEff) { $result.note = 'APPLIED - permanent delete of safe candidates.' }
+        else { $result.note = 'APPLIED - recycled safe candidates.' }
+        $result.errors = $errs.ToArray()
+    } else {
+        foreach ($c in $candArr) {
+            Write-AuditEntry -Action 'tempclean' -Path ([string]$c.path) -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status 'planned' -Reason 'DRY_RUN'
+        }
+    }
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 8); return }
+    $label = 'DRY-RUN'
+    if (-not $isDry) { $label = 'APPLY' }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add(('=== win-sweep TempClean ({0}) === root {1} · min age {2:0.##}h · entries {3} · candidates {4} ({5}) · protected {6}' -f $label, $result.temp_root, [double]$result.min_age_hours, @($result.items).Count, $result.candidate_count, (Format-ByteSize ([long]$result.candidate_bytes)), $result.protected_count))
+    if ($clamped) { $lines.Add(('note: -TempMinAgeHours clamped to {0:0.##}h (requested {1:0.##}h; floor 1h).' -f [double]$minAgeH, [double]$requestedAge)) }
+    if ($isDry) { $lines.Add('DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).') }
+    foreach ($it in @($result.items)) {
+        $extra = ''
+        if ($it.vs_installer_extract) { $extra = ' (VS installer extraction folder)' }
+        $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}h · files {4} · target {5}{6}' -f [string]$it.class, [string]$it.name, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_hours, [int]$it.files, [string]$it.target, $extra))
+    }
+    if (@($result.items).Count -eq 0) { $lines.Add('  (temp root is empty or missing)') }
+    if (-not $isDry) {
+        $lines.Add(('APPLIED - recycled {0} · {1} · locked {2} · failed {3}' -f [int]$result.deleted_count, (Format-ByteSize ([long]$result.deleted_bytes)), [int]$result.locked_count, [int]$result.failed_count))
+    }
+    foreach ($e in @($result.errors)) { $lines.Add('  ! ' + [string]$e) }
+    $lines.Add('Audit log: ' + $AuditDir)
+    Write-Output ($lines -join "`n")
+}
+
 # --- MemoryMonitor v1.2: MemoryTrend + Orphans -----------------------------
 
 function Get-MemoryDetailSample {
@@ -3514,6 +3692,7 @@ switch ($Mode) {
     'Orphans'        { Invoke-Orphans }
     'ArchiveVerify'  { Invoke-ArchiveVerifyMode }
     'TempDryRun'     { Invoke-TempDryRun }
+    'TempClean'      { Invoke-TempClean }
     'AgentSessions'  { Invoke-AgentSessionsMode }
     'ClaudeProjects' { $Providers = @('claude'); Invoke-AgentSessionsMode }
 }
