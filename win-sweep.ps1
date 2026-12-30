@@ -2509,11 +2509,11 @@ function Get-AgentProvidersNormalized {
 function Invoke-AgentSessionsMode {
     $nowUtc = [datetime]::UtcNow
     $providersNorm = @(Get-AgentProvidersNormalized -Values $Providers)
-    $home = $env:USERPROFILE
+    $userHome = $env:USERPROFILE
     $croot = $ClaudeRoot
-    if ([string]::IsNullOrWhiteSpace($croot)) { $croot = Join-Path $home '.claude' }
+    if ([string]::IsNullOrWhiteSpace($croot)) { $croot = Join-Path $userHome '.claude' }
     $xroot = $CodexRoot
-    if ([string]::IsNullOrWhiteSpace($xroot)) { $xroot = Join-Path $home '.codex' }
+    if ([string]::IsNullOrWhiteSpace($xroot)) { $xroot = Join-Path $userHome '.codex' }
     $protectedAll = [System.Collections.Generic.List[object]]::new()
     $claudeInfo = $null
     $codexInfo = $null
