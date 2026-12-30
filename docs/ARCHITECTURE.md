@@ -373,6 +373,75 @@ python3 -B cleaner_core.py duplicates --root ~/Projects --min-mb 100
 | `docs/ARCHITECTURE.md` | this document — design, safety contract, benchmark, verification matrix |
 | `win-sweep.ps1` | Windows PowerShell 5.1/7 single file (Status/Memory/Watch/Scan/Clean/GenCommands, UTF-8 BOM + CRLF, zero external dependencies) |
 | `cleaner_core.py` | Python stdlib reference implementation + CLI (scan, classify, guards, snapshot, delta, quarantine, duplicates, memory parser, PS command generator) |
-| `test_cleaner_core.py` | 53 unittest cases (real git repositories and real temp files) |
+| `test_cleaner_core.py` | 106 unittest cases (real git repositories and real temp files; 53 v0.1 + 53 v0.2) |
 | `benchmark_cleaner.py` | builds a synthetic messy laptop → measures scan/delta/duplicates → removes its temp folder |
 | `AGENT_CLEANUP_SNIPPET.md` | 12-line prevention rule for Codex `AGENTS.md` / Claude Code `CLAUDE.md` |
+
+---
+
+## 13. v0.2 addendum (2026-12-30) — monitors, DiagOutputDir guard, Windows CI
+
+### 13.1 Windows PowerShell 5.1 first-run finding (fixed)
+`@(New-Object 'System.Collections.Generic.List[object]')` throws `System.ArgumentException` in
+Windows PowerShell 5.1 (PowerShell/PowerShell#27558). `Get-MemorySnapshot` (`top_processes = @($topList)`)
+and `Get-DiskSummary` (`return @($out)`) used that pattern, so `Status`, `Memory` and `Watch` crashed while
+`Scan` worked. Rule: create generic lists with `[System.Collections.Generic.List[T]]::new()` and return
+`.ToArray()` instead of `@()`.
+
+### 13.2 Guard order — new step 4b (`DiagOutputDir` bypass)
+After sensitive-content (4) and before the manual hold (5): if the folder contains an extension-less 0-byte
+file (or a file named `DiagOutputDir` / `RdClientAutoTrace`) → `NEVER_TOUCH` `DIAG_BYPASS_SENTINEL`.
+The flag rolls up to parents, like `sensitive`, in both `win-sweep.ps1` (`$dirDiagBypass`) and
+`cleaner_core.py` (`DirNode.diag_bypass`).
+
+### 13.3 StorageMonitor v2.1 (`-Mode StorageMonitor` / `cleaner_core.py storage-monitor`)
+- Read-only sentinel. Policy: Temp threshold 2 GiB, growth warning 0.5 GiB vs previous OK sample, 30-day
+  history retention, reparse-point-blocked measurement, `AutoDeleteManagedFiles=false`.
+- Targets (20): Temp, Windows Temp, CrashDumps (0.5), WER (0.5), Visual Studio Installer (3), notion-updater (2),
+  Spotify\Data (2), Google DriveFS (20 — never delete), Ollama (20), WSL vhdx (30), uv cache (2), pip cache (2),
+  Cargo registry (5), npm cache (2), actions-runner (5), LucasChessR (1), Brave cache (5), Codex runtimes (3),
+  puccinialin (2), Codex projects (15).
+- Measurement `Measure-SafeTree` / `measure_tree_safe`: any reparse point in an ancestor → `REPARSE_BLOCKED`;
+  links inside the tree are skipped and counted (`skipped_links`); read errors → `PARTIAL`.
+- Alerts: `SIZE_LIMIT`, `RAPID_GROWTH`, `LOW_DISK` (< 100 GiB free), `SCAN_PARTIAL`, `REPARSE_BLOCKED`.
+- History: `%LOCALAPPDATA%\WinSweep\monitor\storage-history.jsonl` (one record per pass, pruned to `-RetentionDays 30`),
+  `storage-status.json` (latest result).
+
+### 13.4 MemoryMonitor v1.2 (`-Mode MemoryTrend` / `-Mode Orphans`)
+- Sample (one per run; the opt-in task runs every 5 minutes): time, boot id (`LastBootUpTime`), RAM
+  (`used_percent`, `available_gib`, `physical_gib`), commit, paged/nonpaged pool, standby, CPU, process count,
+  top-30 groups (`name, count, private_gib, working_set_gib, handles, threads`) and top-60 process identities
+  (`identity = pid|start-time`, so PID reuse never merges two processes).
+- JSONL: `%LOCALAPPDATA%\WinSweep\monitor\memory-samples.jsonl`, pruned to `-MemoryRetentionDays 14`.
+- Analysis: only the current boot session (baseline per boot); group and process rows with
+  `Samples FirstGiB LastGiB DeltaGiB MinGiB MaxGiB FirstCount LastCount`; handle growth ≥ 1000/h and
+  thread growth ≥ 100/h alerts (intervals ≥ 3 minutes only); high-memory report for samples ≥ 80 % with the
+  peak's top groups and a Mem Reduct note (working-set trim ≠ released commit).
+- `Orphans`: process whose parent PID no longer exists; `stockfish*` flagged `HIGH`. Report only —
+  `AutoTerminate=false`; the report says so. Windows reuses PIDs, so it is a hint, not proof.
+
+### 13.5 TempDryRun (`-Mode TempDryRun` / `cleaner_core.py temp-dryrun`)
+Classifies the top-level entries of the temp root: `CANDIDATE`, `RECENT`, `PROTECTED_DIAG_BYPASS`,
+`PROTECTED_HOLD`, `PROTECTED_SENSITIVE`, `ACTIVE_LOCK`, `REPARSE_SKIPPED`; flags Visual Studio
+installer extraction folders (`setup.exe`). DRY-RUN only — no delete path exists.
+
+### 13.6 ArchiveVerify (`-Mode ArchiveVerify` / `cleaner_core.py archive-verify`)
+Read-only round-trip check of a retired-folder bundle: `SHA256.txt` format + archive SHA-256; ZIP member
+SHA-256/bytes against `FileManifest-SHA256.csv` (tar.gz: archive hash + member list); optional `-DriveDir`
+copy parity (size + SHA-256 per file). Prints `[PASS]/[FAIL]` checks + `ARCHIVE_VERIFY: PASS|FAIL`; exit code 2 on FAIL.
+In PowerShell the zip is hashed entry by entry via `System.IO.Compression.ZipFile`; tar.gz member hashes are
+checked by the Python core.
+
+### 13.7 Opt-in background tasks (never auto-registered)
+`-InstallTask` (only with `StorageMonitor` or `MemoryTrend`) registers `WinSweep-StorageMonitor` (daily 12:00) or
+`WinSweep-MemoryTrend` (every 5 min) running `wscript.exe //B //NoLogo scripts\hidden-run.vbs <Mode> -Quiet`
+(`hidden-run.vbs` uses `Shell.Run(cmd, 0, True)` so no console window flashes and the exit code is returned).
+Settings: `DisallowStartIfOnBatteries`, `StopIfGoingOnBatteries`, `StartWhenAvailable`, `IgnoreNew`, 15-minute
+limit. `-WhatIf` prints the plan; `-UninstallTask` removes the task. Logs: `%LOCALAPPDATA%\WinSweep\monitor`.
+
+### 13.8 Windows CI
+`.github/workflows/windows-ci.yml` (source: `scripts/windows-ci.workflow.yml`; the app connection cannot push
+workflow files, so the owner creates it once on GitHub web) runs `scripts/ci-windows.ps1` on `windows-latest`:
+PowerShell 5.1 version + parse check, every mode in a fresh `powershell.exe` child, the v0.2 modes, the
+hidden-run.vbs launcher, `InstallTask -WhatIf`, ArchiveVerify PASS and tampered FAIL, then Python unittest (106)
+and py_compile.

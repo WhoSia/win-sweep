@@ -1,0 +1,53 @@
+# AGENTS.md — `WhoSia/win-sweep`
+
+Operating rules for every agent (Claude, Codex, GPT, Gemini, local models, humans) working in this repository.
+
+## What this repository is
+
+- `win-sweep.ps1` — single-file Windows tool, Windows PowerShell 5.1+ / PowerShell 7+, zero external modules.
+  Modes: `Status`, `Memory`, `Scan`, `Clean`, `Watch`, `GenCommands`, and v0.2 `StorageMonitor`, `MemoryTrend`, `Orphans`, `ArchiveVerify`, `TempDryRun`.
+- `cleaner_core.py` — Python 3.10+ standard-library reference core with the same classification and safety rules; `test_cleaner_core.py` is its unittest suite.
+- `scripts/ci-windows.ps1` — Windows CI driver (runs every mode in a fresh `powershell.exe` 5.1 child on `windows-latest` + Python unittest).
+- `scripts/hidden-run.vbs` — windowless launcher used only by the opt-in `-InstallTask` scheduled tasks.
+- `README.md` holds the current state only; `docs/ARCHITECTURE.md` holds guard order, classification matrix, snapshot schema and the verification matrix.
+
+## Shared harness pointers — `dispatch-hub @ 780e842`
+
+The cross-repository harness lives in `WhoSia/dispatch-hub` at commit `780e842a932a2756f48b4951bc8d73193f477f09`.
+Read ONLY the rule slice that matches the task through `HARNESS_INDEX.json` (`routes` → files); never dump whole packs into context.
+
+- Index: <https://github.com/WhoSia/dispatch-hub/blob/780e842/rules/HARNESS_INDEX.json>
+- Start-of-task checklist: <https://github.com/WhoSia/dispatch-hub/blob/780e842/rules/ANTI_SKIP_CHECKLIST_V1.md>
+- **Harness Pack v3** — `GIT_BRANCH_POLICY_V1.json`, `GITHUB_IDENTITY_WHOSIA_V1.json`, `WINDOWS_BAT_PS1_HYGIENE_V1.json`, `SCAN_OCR_AND_CURRICULUM_V1.json`, `CSAT_DIGITIZATION_PIPELINE_V1.json`, `CROSS_MODEL_REVIEW_VERIFY_V1.json`, `DRIVE_BACKUP_AND_ARCHIVE_SAFETY_V1.json`, `TASK_ENVELOPE_V1.json` — <https://github.com/WhoSia/dispatch-hub/tree/780e842/rules>
+- **Harness Pack v4** (`pickle_only: false`) — `KNOWLEDGE_LOOP_V1.json`, `SLOP_GATE_PARITY_V1.json`, `ARCHIVE_BEFORE_RETIRE_V1.json`, `DESIGN_ANTI_BUSY_V1.json`, `SHORTS_SEASON_3EP_V1.json`
+- **Harness Pack v5** — `EXTERNAL_WORKER_OUTBOX_V1.json`, `VISION_LOWRES_GUARD_V1.json`
+
+## Hard rules for this repository
+
+- **Commit identity**: author = committer `WhoSia <71053804+WhoSia@users.noreply.github.com>`; zero AI trailers (`Co-authored-by`, bot identities). Verify with `git log -1 --format='%an <%ae> | %cn <%ce>'`.
+- **Git flow**: direct small commits to `main` (1 file / 1 function / 1 test per commit is fine); `git pull --rebase origin main`, fast-forward push, never force-push.
+- **Workflow files**: the Pickle GitHub App connection cannot push `.github/workflows/*` (GitHub requires the `workflows` permission). The canonical source is `scripts/windows-ci.workflow.yml`; the owner creates `.github/workflows/windows-ci.yml` once on GitHub web. All CI logic stays in `scripts/ci-windows.ps1`, which normal pushes can update.
+- **Windows CI must stay green**: after every push check `gh run list -R WhoSia/win-sweep`; every stage in `scripts/ci-windows.ps1` must print `STAGE_PASS`.
+- **Windows PowerShell 5.1 pitfalls (verified 2026-12-30)**:
+  - Never wrap a `New-Object 'System.Collections.Generic.List[object]'` in `@(...)`: PS 5.1 throws `System.ArgumentException` ("Argument types do not match" / 인수 형식이 일치하지 않습니다, PowerShell/PowerShell#27558). Use `[System.Collections.Generic.List[object]]::new()` and `.ToArray()`.
+  - `win-sweep.ps1` and other `.ps1` files: UTF-8 **with BOM** + CRLF. Files read as ASCII by 5.1: ASCII only.
+  - Do not use PowerShell 7-only syntax (ternary `?:`, `&&`, `??`, `-Parallel`); this script targets 5.1.
+- **Safety contract S1–S8** (README) is binding: dry-run by default; Recycle Bin or quarantine only; NEVER_TOUCH list; no process kill; no forced memory cleaning; no automatic task registration.
+- **DiagOutputDir bypass sentinels**: an extension-less 0-byte file (for example `DiagOutputDir`, `RdClientAutoTrace`) is NEVER_TOUCH, and so is any folder that contains one. Keep `win-sweep.ps1` (`Test-DiagBypassFile` + `DIAG_BYPASS_SENTINEL`) and `cleaner_core.py` (`is_diag_bypass_file`) in parity.
+- **Rule parity**: `win-sweep.ps1` and `cleaner_core.py` carry the same rules. Change both and their tests in the same commit series.
+- **Ponytail**: standard library only, no new external dependencies; reuse before adding; delete what you no longer use.
+- **Test counts**: `python -B -m unittest -v test_cleaner_core.py` (106 tests at v0.2) never goes down; new guards need a test.
+
+## Verification commands
+
+```powershell
+python -B -m unittest -v test_cleaner_core.py
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\ci-windows.ps1
+gh run list -R WhoSia/win-sweep --limit 3
+```
+
+## User-facing contract
+
+- Give the owner PowerShell commands they can paste as-is.
+- Never register a scheduled task automatically. Only an explicit `-InstallTask` (StorageMonitor or MemoryTrend) registers `WinSweep-StorageMonitor` (daily 12:00) or `WinSweep-MemoryTrend` (every 5 min) running `wscript.exe //B //NoLogo scripts\hidden-run.vbs <Mode> -Quiet`; `-WhatIf` prints the plan; `-UninstallTask` removes it. Always print the `schtasks` line, the log folder and the one-line uninstall.
+- Never auto-delete, auto-kill or auto-clean memory. Report only; the owner decides.

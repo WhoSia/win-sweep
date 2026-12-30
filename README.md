@@ -6,8 +6,10 @@
 - A Python standard-library reference core (`cleaner_core.py`) that runs anywhere and carries the same rules.
 - Dry-run by default. Recycle Bin or reversible quarantine only. A hard `NEVER_TOUCH` list.
 - A 12-line drop-in contract for `AGENTS.md` / `CLAUDE.md`, so the sprawl does not happen in the first place.
+- **v0.2.0**: read-only `StorageMonitor v2.1`, `MemoryMonitor v1.2` (`MemoryTrend` / `Orphans`), `ArchiveVerify` (Drive ZIP/SHA-256 round-trip), `TempDryRun`, the `DiagOutputDir` bypass guard, and a windowless opt-in scheduled-task wrapper.
 
-> **v0.1.0 status — read this first.** `win-sweep.ps1` has **not yet been executed on Windows**. It was written and statically checked on Linux. The classification rules, safety guards, snapshot/delta logic, PowerShell quoting and CLI are exercised end-to-end through the Python reference core (`cleaner_core.py`: 53 unit tests, all passing; synthetic benchmark: 18,152 files scanned in ~0.08 s). The Windows-only pieces — CIM memory counters, `Win32_Process`, the `Microsoft.VisualBasic` Recycle Bin call, `Shell.Application` — stay unverified until the first Windows run. Use the [first-run checklist](#first-run-on-windows-safe-order) before pointing it at a real profile.
+> **v0.2.0 status — real Windows first run (2026-12-30, Windows 11, Windows PowerShell 5.1.26100).**
+> The first real run (`-Mode Scan -Roots "$env:USERPROFILE\Downloads"`) passed: `98.2 GB · 399 files · 0.16s`. `-Mode Status` and `-Mode Memory` crashed with `System.ArgumentException: 인수 형식이 일치하지 않습니다` — that was PowerShell/PowerShell#27558 (`@(New-Object List[object])` in PS 5.1) and is fixed in `52f5421`; `Clean` now always prints a heading and a `No reclaimable candidates (0 B).` summary (`c79a40c`). Every mode is exercised on `windows-latest` with Windows PowerShell 5.1 by `.github/workflows/windows-ci.yml` → `scripts/ci-windows.ps1` (source of the workflow file: `scripts/windows-ci.workflow.yml`, because the app connection cannot push workflow files).
 
 ## The problem
 
@@ -22,16 +24,18 @@ win-sweep answers two questions and then gets out of the way:
 
 | ID | Contract | Where it lives |
 |---|---|---|
-| **S1** | **Dry-run by default.** Nothing moves unless `-Apply` is given. `SupportsShouldProcess` + `-WhatIf` work everywhere. | `Invoke-Clean` / `execute_clean(apply=False)` |
+| **S1** | **Dry-run by default.** Nothing moves unless `-Apply` is given. `SupportsShouldProcess` + `-WhatIf` work everywhere. `Clean` always prints a heading and `No reclaimable candidates (0 B).` when nothing is eligible — it never finishes silently. | `Invoke-Clean` / `execute_clean(apply=False)` |
 | **S2** | **Reversible moves only.** Default is the Windows Recycle Bin (`SendToRecycleBin`). `-QuarantineDir` moves into a dated folder with a `manifest.json`. Permanent delete needs `-Permanent -Apply -Force` **and** typing `DELETE`. The Python core has no permanent-delete mode at all. | `Send-ToRecycleBin`, `Invoke-Clean` / `execute_clean`, `recycle_fn` |
 | **S3** | **Protected paths are never touched.** `Windows`, `Program Files*`, `ProgramData`, `$Recycle.Bin`, `AppData\Roaming`, `AppData\Local\Packages`, `.ssh/.gnupg/.aws/.azure/.kube`, `Documents/문서/Pictures/사진/Music/음악/Videos/동영상`, `OneDrive*`, any `.git` segment, and the standard temp roots (`AppData\Local\Temp`, `Windows\Temp`) themselves. | `Get-ProtectedReason` + `Test-SystemTempRoot` / `is_protected_path` + `is_system_temp_root` |
+| **S3b** | **`DiagOutputDir` bypass sentinels are never touched.** An extension-less 0-byte file (for example `DiagOutputDir` or `RdClientAutoTrace`) is a deliberate user by-pass that stops Windows diagnostic trace folders from growing; it — and any folder that contains one — is `NEVER_TOUCH` with reason `DIAG_BYPASS_SENTINEL`. | `Test-DiagBypassFile` + `DiagBypass` map / `is_diag_bypass_file` |
 | **S4** | **Allow-list only.** A folder becomes a candidate only if its name is on the allow-list (pure caches, rebuildable dependencies, temp dumps). Nested candidates collapse into the outermost one. | `$script:SafeCacheNames`, `$script:DepRules`, `$script:TempDirPattern` / same constants in Python |
 | **S5** | **Nothing in use, nothing recent.** Newest mtime under `MinAgeHours` (default 24 h), a fresh lock file (`*.lock`, `*.lck`, `*.pid`, 60 min), a manual hold (`.win_sweep_hold`), or a running process whose command line mentions the path → blocked. Freshness is re-checked right before `-Apply` (`CHANGED_SINCE_SCAN`). | `Resolve-Candidate` steps 6–7, `Get-NewestTicks` / `classify_candidate` steps 6–7, `execute_clean` |
 | **S6** | **git integrity.** If the enclosing repository is dirty, has unpushed commits (or no upstream but commits), has an `index.lock`, contains a git-tracked file inside the candidate, or git state cannot be read → `NEVER_TOUCH`. Broken/prunable worktrees are never deleted automatically: `ORPHAN_CLONE_CHECK` for manual review. | `Find-EnclosingRepo`, `Get-RepoState`, `Test-GitTracked` / `GitGuard` |
 | **S7** | **`NEVER_TOUCH`, `ORPHAN_CLONE_CHECK` and `review` items are never moved.** `Clean` handles `action == recycle` only; `GenCommands` emits review-only commands for the rest. | `Invoke-Clean` filter, `Invoke-GenCommands` / `execute_clean` filter, `build_ps_commands` |
-| **S8** | **Audit and reversible.** Every decision and action goes to a JSONL audit log (`%LOCALAPPDATA%\WinSweep\audit\audit-YYYY-MM-DD.jsonl`). Recycle Bin moves can be restored; quarantine keeps `manifest.json`. The tool leaves no temporary files behind (atomic snapshot writes). | `Write-AuditEntry`, `Save-SweepSnapshot`, `Invoke-Clean` manifest / `save_snapshot`, `execute_clean` manifest |
+| **S8** | **Read-only monitors, audit and reversible.** `StorageMonitor`, `MemoryTrend`, `Orphans`, `ArchiveVerify` and `TempDryRun` never delete, move, kill or clean. Every Clean decision and action goes to a JSONL audit log (`%LOCALAPPDATA%\WinSweep\audit\audit-YYYY-MM-DD.jsonl`). Recycle Bin moves can be restored; quarantine keeps `manifest.json`; snapshot writes are atomic. | `Write-AuditEntry`, `Save-SweepSnapshot`, `Invoke-Clean` manifest / `save_snapshot`, `execute_clean` manifest |
 
 Full guard order, classification matrix and snapshot schema: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Operating rules for agents working on this repository: [AGENTS.md](AGENTS.md).
 
 ## Quick start
 
@@ -48,7 +52,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Watch 
 # 3) Scan + growth delta against the previous snapshot (first day has nothing to compare)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Scan -Top 20
 
-# 4) Cleanup dry-run (moves nothing)
+# 4) Cleanup dry-run (moves nothing; always prints a summary)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Clean
 
 # 5) Reviewable PowerShell commands (-WhatIf first) -> read, then run
@@ -63,10 +67,42 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Clean 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Clean -Apply -Permanent -Force
 ```
 
+### v0.2 read-only monitors
+
+```powershell
+# StorageMonitor v2.1 — Temp 2 GiB / growth 0.5 GiB / 30-day history / reparse-blocked / read-only
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode StorageMonitor
+
+# MemoryMonitor v1.2 — one 5-minute sample + leak trend (FirstGiB -> LastGiB -> DeltaGiB, 14-day JSONL)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode MemoryTrend
+
+# Orphan processes (stockfish* flagged HIGH) — report only, never kills
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Orphans
+
+# Safe Temp cleanup dry-run (classify only; DiagOutputDir bypass files protected)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode TempDryRun
+
+# Retired folder archive round-trip: archive SHA-256, ZIP member sha256/bytes vs manifest, optional Drive copy
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode ArchiveVerify -ArchiveDir "C:\Users\me\Downloads\Research-Retirement-20261223-112714" -DriveDir "G:\내 드라이브\CUBE-REV\...\Local_Workspace_Retirement_20261223-112714"
+
+# Optional background tasks — NEVER registered automatically. Preview with -WhatIf first.
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode StorageMonitor -InstallTask -WhatIf
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode StorageMonitor -InstallTask
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode MemoryTrend -InstallTask
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode StorageMonitor -UninstallTask
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode MemoryTrend -UninstallTask
+```
+
+Task transparency: `WinSweep-StorageMonitor` runs daily at 12:00 and `WinSweep-MemoryTrend` every 5 minutes through
+`wscript.exe //B //NoLogo scripts\hidden-run.vbs <Mode> -Quiet` (no console window, no typing steal) with
+`DisallowStartIfOnBatteries`, `StopIfGoingOnBatteries`, `StartWhenAvailable`, `IgnoreNew` and a 15-minute limit.
+Logs live in `%LOCALAPPDATA%\WinSweep\monitor`. Remove a task with `-UninstallTask` or
+`schtasks /Delete /TN "WinSweep-MemoryTrend" /F`.
+
 ### Any OS — Python 3.10+ reference core (no dependencies)
 
 ```bash
-python3 -B -m unittest -v test_cleaner_core.py          # 53 tests
+python3 -B -m unittest -v test_cleaner_core.py          # 106 tests
 python3 -B benchmark_cleaner.py                          # synthetic benchmark (temp tree removed on exit)
 
 python3 -B cleaner_core.py scan --root ~/Projects --snapshot-dir ~/.win_sweep/snapshots
@@ -76,6 +112,12 @@ python3 -B cleaner_core.py gen-cmds --root ~/Projects --out cleanup_commands.ps1
 python3 -B cleaner_core.py delta --before a.json --after b.json
 python3 -B cleaner_core.py memory --file memory.json
 python3 -B cleaner_core.py duplicates --root ~/Projects --min-mb 100
+
+python3 -B cleaner_core.py storage-monitor --history ~/.win_sweep/storage-history.jsonl
+python3 -B cleaner_core.py memory-trend --samples ~/.win_sweep/memory-samples.jsonl
+python3 -B cleaner_core.py orphans --file processes.json
+python3 -B cleaner_core.py archive-verify --bundle <bundle-dir> [--drive <drive-copy-dir>]
+python3 -B cleaner_core.py temp-dryrun --temp-root /tmp
 ```
 
 ## Modes (`win-sweep.ps1`)
@@ -88,6 +130,15 @@ python3 -B cleaner_core.py duplicates --root ~/Projects --min-mb 100
 | `Scan` | One-pass folder size scan, classification, atomic snapshot, growth delta against the previous snapshot. |
 | `Clean` | Dry-run by default. `-Apply` moves recyclable items to the Recycle Bin, or to `-QuarantineDir`. |
 | `GenCommands` | Writes a reviewable PowerShell bundle per finding — `-WhatIf` preview first, never a permanent delete. |
+| `StorageMonitor` | v0.2 read-only StorageMonitor v2.1: 20 targets (Temp 2 GiB, CrashDumps, Visual Studio Installer, notion-updater, Spotify\Data, Google DriveFS, Ollama, WSL vhdx, uv/pip/cargo/npm, actions-runner, LucasChessR, …), SIZE_LIMIT / RAPID_GROWTH (0.5 GiB) / LOW_DISK alerts, 30-day JSONL history, reparse-point-blocked measurement. `-InstallTask` / `-UninstallTask` opt-in. |
+| `MemoryTrend` | v0.2 MemoryMonitor v1.2: appends one sample (5-minute cadence by task) to 14-day JSONL, per-boot-session baseline, pid+start-time identity (PID reuse safe), group table `FirstGiB → LastGiB → DeltaGiB`, handle/thread growth alerts, ≥80 % RAM cause report. `-InstallTask` / `-UninstallTask` opt-in. |
+| `Orphans` | v0.2 orphan process report (parent PID gone; `stockfish*` flagged HIGH). Report only — never kills. |
+| `ArchiveVerify` | v0.2 retired-folder archive verifier: `SHA256.txt` archive hash, ZIP member SHA-256/bytes against `FileManifest-SHA256.csv` (tar.gz: archive hash + member list), optional `-DriveDir` copy parity. Exit code 2 on FAIL. Read-only. |
+| `TempDryRun` | v0.2 safe Temp cleanup dry-run: classifies top-level entries (`CANDIDATE` / `RECENT` / `PROTECTED_DIAG_BYPASS` / `PROTECTED_HOLD` / `PROTECTED_SENSITIVE` / `ACTIVE_LOCK` / `REPARSE_SKIPPED`). Never deletes. |
+
+New v0.2 parameters: `-MonitorDir` (default `%LOCALAPPDATA%\WinSweep\monitor`), `-ArchiveDir`, `-DriveDir`, `-TempRoot`,
+`-TempLimitGiB 2.0`, `-GrowthLimitGiB 0.5`, `-RetentionDays 30`, `-MemoryRetentionDays 14`, `-LowDiskFreeGiB 100`,
+`-HighMemoryPercent 80`, `-MinTempAgeHours 24`, `-Quiet`, `-InstallTask`, `-UninstallTask`.
 
 ## Drop-in 12-line contract for `AGENTS.md` / `CLAUDE.md`
 
@@ -119,37 +170,42 @@ Clean up the paths, caches and intermediate output you created before you leave.
 5. `-Mode GenCommands -Roots "<small test folder>" -OutFile .\cleanup_commands.ps1` — read the bundle; run a `-WhatIf` line.
 6. Only after that, widen to the default `%USERPROFILE%`, and apply one `-Id` at a time before a full `-Apply`.
 7. Do not use `-Permanent` during bring-up. The Recycle Bin and quarantine are reversible; permanent delete is not.
-
-If the first run throws, the exception line is the bug report: the PowerShell script was never executed on Windows in v0.1.0.
+8. Run the v0.2 read-only modes (`StorageMonitor`, `MemoryTrend`, `Orphans`, `TempDryRun`) any time — they never change anything.
 
 ## What win-sweep will never do
 
 - Move or delete anything without `-Apply`.
-- Touch protected paths, `.git`, `.env*`, keys, databases, user documents or OneDrive folders.
+- Touch protected paths, `.git`, `.env*`, keys, databases, user documents, OneDrive folders or `DiagOutputDir` bypass sentinels.
 - Delete a cache inside a dirty or unpushed repository, or anything modified in the last 24 hours.
-- Kill processes (it reports PIDs instead) or run `wsl --shutdown` for you (it suggests it).
+- Kill processes (it reports PIDs instead), run `wsl --shutdown` for you, or force-clean memory (it suggests it).
+- Delete anything in `TempDryRun`, modify anything in `ArchiveVerify`, or delete Google DriveFS cache (it may hold files not yet uploaded).
+- Register a scheduled task automatically (only an explicit `-InstallTask` does, and `-UninstallTask` reverses it).
 - Generate a permanent-delete command in `GenCommands`.
 
 ## Repository layout
 
 ```text
-win-sweep.ps1              Windows MVP: Status / Memory / Watch / Scan / Clean / GenCommands (UTF-8 BOM + CRLF)
-cleaner_core.py            Python reference core + CLI (same rules as the script, testable anywhere)
-test_cleaner_core.py       unittest suite (53 tests; real temp files and real git repositories)
-benchmark_cleaner.py       synthetic "messy laptop" benchmark (builds, measures, removes its temp tree)
-docs/ARCHITECTURE.md       design, guard order, classification matrix, snapshot schema, verification matrix
-AGENT_CLEANUP_SNIPPET.md   12-line drop-in contract for AGENTS.md / CLAUDE.md
-LICENSE                    MIT
+win-sweep.ps1                    Windows tool: Status / Memory / Watch / Scan / Clean / GenCommands + v0.2 StorageMonitor / MemoryTrend / Orphans / ArchiveVerify / TempDryRun (UTF-8 BOM + CRLF)
+cleaner_core.py                  Python reference core + CLI (same rules as the script, testable anywhere)
+test_cleaner_core.py             unittest suite (106 tests; real temp files and real git repositories)
+benchmark_cleaner.py             synthetic "messy laptop" benchmark (builds, measures, removes its temp tree)
+scripts/ci-windows.ps1           Windows CI driver (PowerShell 5.1 child processes + Python unittest)
+scripts/hidden-run.vbs           windowless launcher for the opt-in scheduled tasks
+scripts/windows-ci.workflow.yml  canonical source of .github/workflows/windows-ci.yml (owner creates it once on GitHub web)
+docs/ARCHITECTURE.md             design, guard order, classification matrix, snapshot schema, verification matrix
+AGENTS.md                        operating rules + shared harness pointers (dispatch-hub @ 780e842)
+AGENT_CLEANUP_SNIPPET.md         12-line drop-in contract for AGENTS.md / CLAUDE.md
+LICENSE                          MIT
 ```
 
-## Tests and benchmark (Linux sandbox, v0.1.0)
+## Tests and verification
 
 | Check | Result |
 |---|---|
-| `python3 -B -m unittest discover` | **53 / 53 passing** (~0.4 s) |
-| `python3 -B benchmark_cleaner.py` | 18,152 files · 1,014 folders · 100.1 MB → **0.0755 s** scan (≈240k files/s), 92.8 MB reclaimable, snapshot 0.12 MB, delta 0.3 ms, duplicate pass 0.07 s, peak RSS 31.1 MB; temp tree removed |
-| `win-sweep.ps1` static check | bracket/quote balance (string/comment-aware), UTF-8 BOM + CRLF, no smart quotes — **not** a PowerShell parser |
-| `win-sweep.ps1` on Windows | **not executed yet** (see status note above) |
+| `python3 -B -m unittest -v test_cleaner_core.py` | **106 / 106 passing** (53 v0.1 + 53 v0.2) |
+| `python3 -B benchmark_cleaner.py` | 18,152 files · 1,014 folders · 100.1 MB → ~0.08 s scan, 92.8 MB reclaimable, temp tree removed |
+| `win-sweep.ps1` on Windows 11 / Windows PowerShell 5.1 (2026-12-30, first run) | `Scan` OK (`98.2 GB · 399 files · 0.16s`); `Status`/`Memory` `ArgumentException` root cause PowerShell#27558 → fixed; `Clean` heading + empty-result summary added |
+| `.github/workflows/windows-ci.yml` (windows-latest, PowerShell 5.1 + Python) | runs `scripts/ci-windows.ps1`: parse check, Status, Memory, Memory -Json, Scan ×2, Clean dry-run, GenCommands, Clean empty-result, Watch, StorageMonitor ×2, TempDryRun, MemoryTrend ×2, Orphans, hidden-run.vbs, InstallTask -WhatIf, ArchiveVerify PASS + tampered FAIL, Python unittest, py_compile |
 
 ## License
 
