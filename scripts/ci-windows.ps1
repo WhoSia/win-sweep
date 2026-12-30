@@ -814,6 +814,70 @@ Invoke-Stage -Name 'Hygiene -EmitScheduledTaskScript (text only, nothing registe
 }
 
 # -----------------------------------------------------------------------------
+# 2e. v0.4 RepoAudit (Documents duplicate candidates / protected repos, report only)
+# -----------------------------------------------------------------------------
+Invoke-Stage -Name 'Build RepoAudit fixture' -Body {
+    $docsFx = Join-Path $stateDir 'docs-fixture'
+    if (Test-Path -LiteralPath $docsFx) { Remove-Item -LiteralPath $docsFx -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $docsFx | Out-Null
+    $plain = @('OCR-Forge', 'OCR-Forge-Lab', 'Notes')
+    foreach ($n in $plain) { New-Item -ItemType Directory -Force -Path (Join-Path $docsFx $n) | Out-Null }
+    $remotes = @{
+        'K-PoF RnE'    = 'https://github.com/x/kpof.git'
+        'MCP-Hub'      = 'https://github.com/x/mcp-hub.git'
+        'MCP-Hub-main' = 'https://github.com/x/mcp-hub.git'
+    }
+    foreach ($n in @($remotes.Keys)) {
+        $p = Join-Path $docsFx $n
+        New-Item -ItemType Directory -Force -Path $p | Out-Null
+        $r = Invoke-NativeCapture -Exe 'git' -Arguments @('init', '-q', $p)
+        if ($r.ExitCode -ne 0) { throw ("git init failed for " + $n + ": " + $r.Text) }
+        $r2 = Invoke-NativeCapture -Exe 'git' -Arguments @('-C', $p, 'remote', 'add', 'origin', [string]$remotes[$n])
+        if ($r2.ExitCode -ne 0) { throw ("git remote add failed for " + $n + ": " + $r2.Text) }
+    }
+    Write-Host "repoaudit fixture: $docsFx"
+}
+
+Invoke-Stage -Name 'RepoAudit (-Json, report only)' -Body {
+    $docsFx = Join-Path $stateDir 'docs-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'RepoAudit', '-DocumentsRoot', $docsFx, '-ProtectedRepo', 'K-PoF RnE', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ($obj.read_only -ne $true) { throw 'RepoAudit read_only flag missing' }
+    if (@($obj.entries).Count -ne 6) { throw ("expected 6 RepoAudit entries, got " + @($obj.entries).Count) }
+    $byName = @{}
+    foreach ($en in @($obj.entries)) { $byName[[string]$en.name] = $en }
+    if ($byName['K-PoF RnE'].protected -ne $true) { throw 'K-PoF RnE not flagged protected' }
+    if ($byName['K-PoF RnE'].is_git -ne $true) { throw 'K-PoF RnE is_git missing' }
+    if ([string]$byName['K-PoF RnE'].origin -ne 'https://github.com/x/kpof.git') { throw ('K-PoF RnE origin wrong: ' + $byName['K-PoF RnE'].origin) }
+    if ($byName['Notes'].protected -eq $true) { throw 'Notes wrongly flagged protected' }
+    if ([int]$obj.group_count -lt 3) { throw ("expected at least 3 duplicate groups, got " + $obj.group_count) }
+    $keys = @()
+    foreach ($g in @($obj.groups)) { $keys += ([string]$g.kind + '|' + [string]$g.key) }
+    if ($keys -notcontains 'SIMILAR_NAME|mcp-hub') { throw 'SIMILAR_NAME mcp-hub group missing' }
+    if ($keys -notcontains 'SIMILAR_NAME|ocr-forge') { throw 'SIMILAR_NAME ocr-forge group missing' }
+    if ($keys -notcontains 'SAME_REMOTE|https://github.com/x/mcp-hub') { throw 'SAME_REMOTE mcp-hub group missing' }
+    if ([int]$obj.duplicate_candidate_count -ne 4) { throw ("expected 4 duplicate candidates, got " + $obj.duplicate_candidate_count) }
+    $t2 = Invoke-WinSweep -Arguments @('-Mode', 'RepoAudit', '-DocumentsRoot', $docsFx, '-Json')
+    $obj2 = $t2 | ConvertFrom-Json
+    if (@($obj2.protected_repos) -notcontains 'K-PoF RnE') { throw 'default protected repo K-PoF RnE missing' }
+    foreach ($n in @('K-PoF RnE', 'MCP-Hub', 'MCP-Hub-main', 'OCR-Forge', 'OCR-Forge-Lab', 'Notes')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $docsFx $n))) { throw ("RepoAudit removed " + $n) }
+    }
+    Write-Host ("repoaudit groups={0} dup={1}" -f $obj.group_count, $obj.duplicate_candidate_count)
+}
+
+Invoke-Stage -Name 'RepoAudit (text)' -Body {
+    $docsFx = Join-Path $stateDir 'docs-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'RepoAudit', '-DocumentsRoot', $docsFx, '-ProtectedRepo', 'K-PoF RnE')
+    Assert-Contains $t 'win-sweep RepoAudit'
+    Assert-Contains $t 'Duplicate candidates (report only):'
+    Assert-Contains $t '[SIMILAR_NAME] mcp-hub'
+    Assert-Contains $t '[SAME_REMOTE] https://github.com/x/mcp-hub'
+    Assert-Contains $t 'PROTECTED'
+    Assert-Contains $t 'REPORT-ONLY - nothing was deleted or moved.'
+}
+
+# -----------------------------------------------------------------------------
 # 3. Python reference core
 # -----------------------------------------------------------------------------
 Invoke-Stage -Name 'Python unit tests (test_cleaner_core.py)' -Body {
