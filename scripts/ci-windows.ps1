@@ -36,20 +36,39 @@ function Invoke-Stage {
     }
 }
 
+function Invoke-NativeCapture {
+    # Runs a native command and captures stdout+stderr as text. Windows PowerShell 5.1
+    # turns ordinary stderr lines (e.g. unittest '... ok') into NativeCommandError
+    # records under $ErrorActionPreference = 'Stop', so relax it locally and always
+    # rely on $LASTEXITCODE for success/failure.
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [string[]]$Arguments = @()
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $Exe @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $text = (@($out) | ForEach-Object { "$_" }) -join "`n"
+    return [pscustomobject]@{ ExitCode = $code; Text = $text }
+}
+
 function Invoke-WinSweep {
     # Runs win-sweep.ps1 in a fresh Windows PowerShell 5.1 process, prints stdout
     # and throws when the exit code is non-zero. Returns the combined text.
     param([string[]]$Arguments = @())
     $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $script = Join-Path $RepoDir 'win-sweep.ps1'
-    $lines = & $exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
-    $code = $LASTEXITCODE
-    $text = (@($lines) | ForEach-Object { "$_" }) -join "`n"
-    Write-Host $text
-    if ($code -ne 0) {
-        throw ("win-sweep.ps1 " + ($Arguments -join ' ') + " exited with code $code")
+    $r = Invoke-NativeCapture -Exe $exe -Arguments (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) + $Arguments)
+    Write-Host $r.Text
+    if ($r.ExitCode -ne 0) {
+        throw ("win-sweep.ps1 " + ($Arguments -join ' ') + " exited with code $($r.ExitCode)")
     }
-    return $text
+    return $r.Text
 }
 
 function Assert-Contains {
@@ -67,7 +86,7 @@ function New-Fixture {
     New-Item -ItemType Directory -Force -Path (Join-Path $fx 'proj\node_modules\pkg') | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $fx 'cache\__pycache__') | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $fx 'tmp_old') | Out-Null
-    New-Item -ItemType Directory -Force -Path (Join-Path $fx 'diag\DiagOutputDir') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $fx 'diag') | Out-Null
     Set-Content -LiteralPath (Join-Path $fx 'proj\package.json') -Value '{"name":"fixture"}' -Encoding Ascii
     Set-Content -LiteralPath (Join-Path $fx 'proj\node_modules\pkg\index.js') -Value 'module.exports = 1;' -Encoding Ascii
     Set-Content -LiteralPath (Join-Path $fx 'cache\__pycache__\a.pyc') -Value 'pyc' -Encoding Ascii
@@ -309,31 +328,27 @@ Invoke-Stage -Name 'ArchiveVerify detects tampering' -Body {
     if (Test-Path -LiteralPath $tamper) { Remove-Item -LiteralPath $tamper -Recurse -Force }
     Copy-Item -LiteralPath $archiveDir -Destination $tamper -Recurse -Force
     Add-Content -LiteralPath (Join-Path $tamper 'SHA256.txt') -Value 'tampered' -Encoding Ascii
-    $out = & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoDir 'win-sweep.ps1') -Mode ArchiveVerify -ArchiveDir $tamper 2>&1
-    $code = $LASTEXITCODE
-    $text = (@($out) | ForEach-Object { "$_" }) -join "`n"
-    Write-Host $text
-    if ($text -notmatch 'ARCHIVE_VERIFY: FAIL') { throw 'ArchiveVerify did not flag the tampered bundle' }
-    if ($code -eq 0) { throw 'ArchiveVerify should exit non-zero on FAIL' }
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $r = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $RepoDir 'win-sweep.ps1'), '-Mode', 'ArchiveVerify', '-ArchiveDir', $tamper)
+    Write-Host $r.Text
+    if ($r.Text -notmatch 'ARCHIVE_VERIFY: FAIL') { throw 'ArchiveVerify did not flag the tampered bundle' }
+    if ($r.ExitCode -eq 0) { throw 'ArchiveVerify should exit non-zero on FAIL' }
 }
 
 # -----------------------------------------------------------------------------
 # 3. Python reference core
 # -----------------------------------------------------------------------------
 Invoke-Stage -Name 'Python unit tests (test_cleaner_core.py)' -Body {
-    $out = & python -B -m unittest -v test_cleaner_core.py 2>&1
-    $code = $LASTEXITCODE
-    $text = (@($out) | ForEach-Object { "$_" }) -join "`n"
-    Write-Host $text
-    if ($code -ne 0) { throw "python unittest exited with $code" }
-    if ($text -notmatch '(?m)^OK\s*$') { throw 'python unittest did not print OK' }
+    $r = Invoke-NativeCapture -Exe 'python' -Arguments @('-B', '-m', 'unittest', '-v', 'test_cleaner_core.py')
+    Write-Host $r.Text
+    if ($r.ExitCode -ne 0) { throw "python unittest exited with $($r.ExitCode)" }
+    if ($r.Text -notmatch '(?m)^OK\s*$') { throw 'python unittest did not print OK' }
 }
 
 Invoke-Stage -Name 'Python syntax check (py_compile)' -Body {
-    $out = & python -B -m py_compile cleaner_core.py benchmark_cleaner.py test_cleaner_core.py 2>&1
-    $code = $LASTEXITCODE
-    $out | ForEach-Object { Write-Host $_ }
-    if ($code -ne 0) { throw "py_compile exited with $code" }
+    $r = Invoke-NativeCapture -Exe 'python' -Arguments @('-B', '-m', 'py_compile', 'cleaner_core.py', 'benchmark_cleaner.py', 'test_cleaner_core.py')
+    if ($r.Text) { Write-Host $r.Text }
+    if ($r.ExitCode -ne 0) { throw "py_compile exited with $($r.ExitCode)" }
 }
 
 # -----------------------------------------------------------------------------
