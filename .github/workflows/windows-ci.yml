@@ -1,0 +1,32 @@
+# Canonical source for `.github/workflows/windows-ci.yml`.
+#
+# The Pickle GitHub App connection cannot push files under `.github/workflows/`
+# (GitHub rejects them without the `workflows` permission), so this one file is
+# created once by the owner at:
+#   https://github.com/WhoSia/win-sweep/new/main?filename=.github%2Fworkflows%2Fwindows-ci.yml
+# with exactly the content below (minus this comment block).
+# All CI logic lives in scripts/ci-windows.ps1, which normal pushes can update.
+
+name: Windows CI (PowerShell 5.1 + Python)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-ps51:
+    name: windows-latest - Windows PowerShell 5.1 + Python unittest
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Windows PowerShell 5.1 CI driver
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\ci-windows.ps1
