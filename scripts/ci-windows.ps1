@@ -103,6 +103,15 @@ function New-Fixture {
     return $fx
 }
 
+function Set-FixtureOld {
+    param([string]$Path, [int]$DaysAgo = 30)
+    $when = (Get-Date).AddDays(-1 * $DaysAgo)
+    Get-Item -LiteralPath $Path -Force | ForEach-Object {
+        $_.LastWriteTime = $when
+        $_.CreationTime = $when
+    }
+}
+
 $stateDir = Join-Path $env:RUNNER_TEMP 'winsweep-state'
 if (Test-Path -LiteralPath $stateDir) { Remove-Item -LiteralPath $stateDir -Recurse -Force }
 $snapDir = Join-Path $stateDir 'snapshots'
@@ -111,6 +120,8 @@ $monitorDir = Join-Path $stateDir 'monitor'
 $archiveDir = Join-Path $stateDir 'archive-bundle'
 $driveCopyDir = Join-Path $stateDir 'drive-copy'
 $tempFixture = Join-Path $stateDir 'temp-fixture'
+$claudeHome = Join-Path $stateDir 'agent-claude'
+$codexHome = Join-Path $stateDir 'agent-codex'
 New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 
 # -----------------------------------------------------------------------------
@@ -220,6 +231,8 @@ Invoke-Stage -Name 'StorageMonitor' -Body {
     $t = Invoke-WinSweep -Arguments @('-Mode', 'StorageMonitor', '-MonitorDir', $monitorDir, '-Json')
     $obj = $t | ConvertFrom-Json
     if ($null -eq $obj.rows -or @($obj.rows).Count -lt 5) { throw 'StorageMonitor returned too few rows' }
+    $braveRow = @($obj.rows | Where-Object { $_.name -eq 'Brave Service Worker Cache' })
+    if ($braveRow.Count -lt 1) { throw 'Brave Service Worker Cache target missing from StorageMonitor' }
     Write-Host ("storage rows={0} alerts={1} free_disk_gib={2}" -f @($obj.rows).Count, @($obj.alerts).Count, $obj.free_disk_gib)
 }
 
@@ -333,6 +346,241 @@ Invoke-Stage -Name 'ArchiveVerify detects tampering' -Body {
     Write-Host $r.Text
     if ($r.Text -notmatch 'ARCHIVE_VERIFY: FAIL') { throw 'ArchiveVerify did not flag the tampered bundle' }
     if ($r.ExitCode -eq 0) { throw 'ArchiveVerify should exit non-zero on FAIL' }
+}
+
+# -----------------------------------------------------------------------------
+# 2b. v0.3 AgentSessions + harvested telemetry (Brave SW cache / VS Temp / atomic .tmp)
+# -----------------------------------------------------------------------------
+Invoke-Stage -Name 'Build AgentSessions fixture' -Body {
+    foreach ($p in @($claudeHome, $codexHome)) {
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+    }
+    $ascii = [System.Text.Encoding]::ASCII
+    # Claude projects (alpha + beta)
+    $pa = Join-Path $claudeHome 'projects\proj-alpha'
+    New-Item -ItemType Directory -Force -Path (Join-Path $pa 'memory') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $pa 'cache') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $claudeHome 'projects\proj-beta') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $pa 'old-session.jsonl'), '{"old":1}', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $pa 'recent-session.jsonl'), '{"recent":1}', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $pa 'CLAUDE.md'), 'rules', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $pa 'settings.json'), '{}', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $pa 'memory\notes.md'), 'mem', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $pa 'cache\old.tmp'), 'cache', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $claudeHome 'projects\proj-beta\old-session.jsonl'), '{"beta":1}', $ascii)
+    foreach ($rel in @('projects\proj-alpha\old-session.jsonl', 'projects\proj-alpha\CLAUDE.md',
+                       'projects\proj-alpha\settings.json', 'projects\proj-alpha\memory\notes.md',
+                       'projects\proj-alpha\memory', 'projects\proj-alpha\cache\old.tmp',
+                       'projects\proj-alpha\cache', 'projects\proj-beta\old-session.jsonl')) {
+        Set-FixtureOld -Path (Join-Path $claudeHome $rel) -DaysAgo 30
+    }
+    # Codex safe stale targets
+    foreach ($d in @('.tmp', 'archived_sessions', 'cache', 'sessions\2025', 'sessions\2026', 'log', 'tmp', '.chatgpt-projects\bigproj', 'skills', 'memories', 'rules')) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $codexHome $d) | Out-Null
+    }
+    [System.IO.File]::WriteAllText((Join-Path $codexHome '.tmp\old.bin'), ('t' * 50), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'archived_sessions\old.jsonl'), ('a' * 60), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'cache\old.dat'), ('c' * 70), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'sessions\2025\old-rollout.jsonl'), ('s' * 80), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'sessions\2026\recent-rollout.jsonl'), ('r' * 10), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'log\old.log'), ('l' * 20), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'tmp\old.tmp'), ('p' * 30), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome '.chatgpt-projects\bigproj\data.bin'), ('d' * 2048), $ascii)
+    # Hard-protected files (old mtimes so age never saves them)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'auth.json'), '{"token":"SECRET-AUTH-TOKEN-DO-NOT-TOUCH"}', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'config.toml'), "model = 'x'", $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'AGENTS.md'), 'rules', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'skills\s.md'), 'skill', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'memories\m.md'), 'mem', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $codexHome 'rules\r.md'), 'rule', $ascii)
+    foreach ($rel in @('.tmp\old.bin', 'archived_sessions\old.jsonl', 'cache\old.dat',
+                       'sessions\2025\old-rollout.jsonl', 'sessions\2025', 'log\old.log', 'tmp\old.tmp',
+                       '.chatgpt-projects\bigproj\data.bin', '.chatgpt-projects\bigproj',
+                       'auth.json', 'config.toml', 'AGENTS.md', 'skills\s.md', 'memories\m.md', 'rules\r.md')) {
+        Set-FixtureOld -Path (Join-Path $codexHome $rel) -DaysAgo 30
+    }
+}
+
+Invoke-Stage -Name 'AgentSessions dry-run (text, nothing deleted)' -Body {
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'AgentSessions', '-ClaudeRoot', $claudeHome, '-CodexRoot', $codexHome, '-SnapshotDir', $snapDir, '-AuditDir', $auditDir)
+    Assert-Contains $t 'win-sweep AgentSessions (DRY-RUN)'
+    Assert-Contains $t 'old-session.jsonl'
+    Assert-Contains $t 'report-only'
+    Assert-Contains $t 'auth.json'
+    if ($t -match 'SECRET-AUTH-TOKEN') { throw 'auth.json content appeared in AgentSessions output' }
+    foreach ($p in @((Join-Path $claudeHome 'projects\proj-alpha\old-session.jsonl'), (Join-Path $codexHome '.tmp\old.bin'))) {
+        if (-not (Test-Path -LiteralPath $p)) { throw ("dry-run deleted " + $p) }
+    }
+}
+
+Invoke-Stage -Name 'AgentSessions dry-run (-Json counts, guards)' -Body {
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'AgentSessions', '-ClaudeRoot', $claudeHome, '-CodexRoot', $codexHome, '-SnapshotDir', $snapDir, '-AuditDir', $auditDir, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.candidate_count -ne 9) { throw ("expected 9 candidates, got " + $obj.candidate_count) }
+    if ($obj.dry_run -ne $true -or $obj.applied -eq $true) { throw 'expected dry-run JSON flags' }
+    $paths = @($obj.candidates | ForEach-Object { [string]$_.path })
+    foreach ($p in $paths) {
+        if ($p -match 'CLAUDE\.md|settings\.json|recent-session|auth\.json|chatgpt-projects') {
+            throw ("protected/recent/report-only path in candidates: " + $p)
+        }
+    }
+    $tot = $obj.codex.report_only_totals
+    if ([int]$tot.files -lt 1 -or [int]$tot.bytes -lt 2048) { throw '.chatgpt-projects report-only totals missing' }
+    $big = @($obj.codex.report_only | Where-Object { $_.name -eq 'bigproj' })
+    if ($big.Count -lt 1) { throw 'bigproj report-only row missing' }
+    $hp = @($obj.codex.hard_protected | Where-Object { $_.name -eq 'auth.json' -and $_.present -eq $true })
+    if ($hp.Count -lt 1) { throw 'auth.json hard-protected entry missing' }
+    Write-Host ("candidates={0} bytes={1} claude={2} codex={3}" -f $obj.candidate_count, $obj.candidate_bytes, $obj.claude_candidate_count, $obj.codex_candidate_count)
+}
+
+Invoke-Stage -Name 'AgentSessions -KeepDays 60 keeps 30-day sessions' -Body {
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'AgentSessions', '-ClaudeRoot', $claudeHome, '-CodexRoot', $codexHome, '-KeepDays', '60', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.candidate_count -ne 0) { throw ("expected 0 candidates at KeepDays 60, got " + $obj.candidate_count) }
+}
+
+Invoke-Stage -Name 'AgentSessions -Providers/-ProjectFilter' -Body {
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'AgentSessions', '-ClaudeRoot', $claudeHome, '-CodexRoot', $codexHome, '-Providers', 'claude', '-ProjectFilter', '*alpha*', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.candidate_count -ne 2) { throw ("expected 2 alpha claude candidates, got " + $obj.candidate_count) }
+    if (@($obj.providers) -notcontains 'claude') { throw 'providers missing claude' }
+    foreach ($p in @($obj.candidates | ForEach-Object { [string]$_.path })) {
+        if ($p -notmatch 'proj-alpha') { throw ("filter leaked path: " + $p) }
+    }
+    if ($null -ne $obj.codex) { throw 'Providers claude should not include codex' }
+}
+
+Invoke-Stage -Name 'AgentSessions ClaudeProjects alias' -Body {
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'ClaudeProjects', '-ClaudeRoot', $claudeHome, '-CodexRoot', $codexHome, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.candidate_count -ne 3) { throw ("expected 3 claude candidates via alias, got " + $obj.candidate_count) }
+    if ($null -ne $obj.codex) { throw 'ClaudeProjects alias should not scan codex' }
+}
+
+Invoke-Stage -Name 'AgentSessions -ArchiveTo dry-run creates no zip' -Body {
+    $z = Join-Path $stateDir 'agent-dryrun.zip'
+    if (Test-Path -LiteralPath $z) { Remove-Item -LiteralPath $z -Force }
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'AgentSessions', '-ClaudeRoot', $claudeHome, '-CodexRoot', $codexHome, '-ArchiveTo', $z, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if (Test-Path -LiteralPath $z) { throw 'dry-run created the archive' }
+    if ([int]$obj.deleted_count -ne 0) { throw 'dry-run reported deletions' }
+    if ($obj.archive.verified -eq $true) { throw 'dry-run archive should not be verified/created' }
+}
+
+Invoke-Stage -Name 'AgentSessions -Apply -ArchiveTo (SHA-256 verify, then delete)' -Body {
+    $z = Join-Path $stateDir 'agent-archive.zip'
+    if (Test-Path -LiteralPath $z) { Remove-Item -LiteralPath $z -Force }
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'AgentSessions', '-ClaudeRoot', $claudeHome, '-CodexRoot', $codexHome, '-Apply', '-ArchiveTo', $z, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ($obj.applied -ne $true) { throw 'apply JSON not applied' }
+    if ($obj.archive.verified -ne $true) { throw 'archive not verified' }
+    if ([int]$obj.deleted_count -ne 9) { throw ("expected deleted 9, got " + $obj.deleted_count) }
+    $zipHash = (Get-FileHash -LiteralPath $z -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($zipHash -ne ([string]$obj.archive.sha256).ToLowerInvariant()) { throw 'zip sha256 mismatch' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($z)
+    try {
+        $names = @($zip.Entries | ForEach-Object { $_.FullName })
+        if ($names.Count -ne [int]$obj.archive.member_count) { throw 'zip member count mismatch' }
+        if ($names -notcontains 'claude/projects/proj-alpha/old-session.jsonl') { throw 'claude member missing in zip' }
+        if ($names -notcontains 'codex/sessions/2025/old-rollout.jsonl') { throw 'codex member missing in zip' }
+    } finally { $zip.Dispose() }
+    foreach ($p in @((Join-Path $claudeHome 'projects\proj-alpha\old-session.jsonl'),
+                     (Join-Path $claudeHome 'projects\proj-alpha\cache'),
+                     (Join-Path $claudeHome 'projects\proj-beta\old-session.jsonl'),
+                     (Join-Path $codexHome '.tmp\old.bin'),
+                     (Join-Path $codexHome 'archived_sessions\old.jsonl'),
+                     (Join-Path $codexHome 'cache\old.dat'),
+                     (Join-Path $codexHome 'sessions\2025'),
+                     (Join-Path $codexHome 'log\old.log'),
+                     (Join-Path $codexHome 'tmp\old.tmp'))) {
+        if (Test-Path -LiteralPath $p) { throw ("candidate still exists after apply: " + $p) }
+    }
+    foreach ($p in @((Join-Path $claudeHome 'projects\proj-alpha\recent-session.jsonl'),
+                     (Join-Path $claudeHome 'projects\proj-alpha\CLAUDE.md'),
+                     (Join-Path $claudeHome 'projects\proj-alpha\settings.json'),
+                     (Join-Path $claudeHome 'projects\proj-alpha\memory\notes.md'),
+                     (Join-Path $codexHome 'sessions\2026\recent-rollout.jsonl'),
+                     (Join-Path $codexHome 'auth.json'),
+                     (Join-Path $codexHome 'config.toml'),
+                     (Join-Path $codexHome '.chatgpt-projects\bigproj\data.bin'))) {
+        if (-not (Test-Path -LiteralPath $p)) { throw ("protected item disappeared: " + $p) }
+    }
+    if ((Get-Content -LiteralPath (Join-Path $codexHome 'auth.json') -Raw) -notmatch 'SECRET-AUTH-TOKEN') { throw 'auth.json was modified' }
+}
+
+Invoke-Stage -Name 'AgentSessions -Apply without archive (second fixture)' -Body {
+    $h2 = Join-Path $stateDir 'agent-small'
+    if (Test-Path -LiteralPath $h2) { Remove-Item -LiteralPath $h2 -Recurse -Force }
+    $c2 = Join-Path $h2 'claude\projects\p1'
+    $x2 = Join-Path $h2 'codex\.tmp'
+    New-Item -ItemType Directory -Force -Path $c2 | Out-Null
+    New-Item -ItemType Directory -Force -Path $x2 | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $c2 'gone.jsonl'), 'g', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $c2 'keep.jsonl'), 'k', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $x2 'gone.bin'), 'b', $ascii)
+    Set-FixtureOld -Path (Join-Path $c2 'gone.jsonl') -DaysAgo 30
+    Set-FixtureOld -Path (Join-Path $x2 'gone.bin') -DaysAgo 30
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'AgentSessions', '-ClaudeRoot', (Join-Path $h2 'claude'), '-CodexRoot', (Join-Path $h2 'codex'), '-Apply', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.deleted_count -ne 2) { throw ("expected deleted 2, got " + $obj.deleted_count) }
+    if ($null -ne $obj.archive) { throw 'archive should be null without -ArchiveTo' }
+    if (Test-Path -LiteralPath (Join-Path $c2 'gone.jsonl')) { throw 'stale claude jsonl not deleted' }
+    if (Test-Path -LiteralPath (Join-Path $x2 'gone.bin')) { throw 'stale codex tmp not deleted' }
+    if (-not (Test-Path -LiteralPath (Join-Path $c2 'keep.jsonl'))) { throw 'recent claude jsonl was deleted' }
+}
+
+Invoke-Stage -Name 'Atomic write leaves no .tmp when Replace fails' -Body {
+    $statusPath = Join-Path $monitorDir 'storage-status.json'
+    if (-not (Test-Path -LiteralPath $statusPath)) { throw 'storage-status.json missing (StorageMonitor stage must run first)' }
+    $fs = [System.IO.File]::Open($statusPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $r = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $RepoDir 'win-sweep.ps1'), '-Mode', 'StorageMonitor', '-MonitorDir', $monitorDir, '-Json')
+        Write-Host ("locked Replace exit code = " + $r.ExitCode)
+        if ($r.ExitCode -eq 0) { throw 'StorageMonitor unexpectedly succeeded while status file was locked' }
+        $tmps = @(Get-ChildItem -LiteralPath $monitorDir -Filter '*.tmp' -Force -ErrorAction SilentlyContinue)
+        if ($tmps.Count -gt 0) { throw ("leaked .tmp files: " + (($tmps | ForEach-Object { $_.Name }) -join ', ')) }
+        $backs = @(Get-ChildItem -LiteralPath $monitorDir -Filter '*.replace-backup' -Force -ErrorAction SilentlyContinue)
+        if ($backs.Count -gt 0) { throw ("leaked backup files: " + (($backs | ForEach-Object { $_.Name }) -join ', ')) }
+    } finally { $fs.Dispose() }
+}
+
+Invoke-Stage -Name 'Status highlights (Brave Service Worker Cache + VS Temp)' -Body {
+    $braveUser = Join-Path $stateDir 'brave-user-default'
+    $bsw = Join-Path $braveUser 'Service Worker\CacheStorage'
+    New-Item -ItemType Directory -Force -Path $bsw | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $bsw 'big.bin'), ('b' * 4096), $ascii)
+    $vsFixture = Join-Path $stateDir 'vs-temp-fixture'
+    foreach ($d in @('vs-inst1', 'vs-inst2')) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $vsFixture $d) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $vsFixture ($d + '\setup.exe')), 'x', $ascii)
+    }
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'Status', '-SnapshotDir', $snapDir, '-AuditDir', $auditDir, '-BraveUserData', $braveUser, '-BraveCacheWarnGiB', '0.000001', '-TempRoot', $vsFixture, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ($obj.highlights.brave_sw_cache.warn -ne $true) { throw 'Brave SW cache warn not set' }
+    if ([long]$obj.highlights.brave_sw_cache.bytes -lt 4096) { throw 'Brave SW cache bytes missing' }
+    if ($obj.highlights.vs_temp.repeated -ne $true) { throw 'VS temp repeated not detected' }
+    if ([int]$obj.highlights.vs_temp.folder_count -ne 2) { throw 'VS temp folder_count expected 2' }
+    $t2 = Invoke-WinSweep -Arguments @('-Mode', 'Status', '-SnapshotDir', $snapDir, '-AuditDir', $auditDir, '-BraveUserData', $braveUser, '-BraveCacheWarnGiB', '0.000001', '-TempRoot', $vsFixture)
+    Assert-Contains $t2 'Brave Service Worker Cache'
+    Assert-Contains $t2 'VS Temp: 2 installer folders'
+    Assert-Contains $t2 'REPEATED_EXTRACTION'
+}
+
+Invoke-Stage -Name 'Scan highlights (Brave Service Worker Cache + VS Temp)' -Body {
+    $braveUser = Join-Path $stateDir 'brave-user-default'
+    $vsFixture = Join-Path $stateDir 'vs-temp-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'Scan', '-Roots', $fx, '-SnapshotDir', $snapDir, '-AuditDir', $auditDir, '-Top', '5', '-BraveUserData', $braveUser, '-BraveCacheWarnGiB', '0.000001', '-TempRoot', $vsFixture)
+    Assert-Contains $t 'win-sweep Scan'
+    Assert-Contains $t 'Brave Service Worker Cache'
+    Assert-Contains $t 'REPEATED_EXTRACTION'
+    $t2 = Invoke-WinSweep -Arguments @('-Mode', 'Scan', '-Roots', $fx, '-SnapshotDir', $snapDir, '-AuditDir', $auditDir, '-Top', '5', '-BraveUserData', $braveUser, '-BraveCacheWarnGiB', '0.000001', '-TempRoot', $vsFixture, '-Json')
+    $obj = $t2 | ConvertFrom-Json
+    if ($obj.highlights.brave_sw_cache.warn -ne $true) { throw 'Scan JSON Brave warn missing' }
+    if ($obj.highlights.vs_temp.repeated -ne $true) { throw 'Scan JSON VS temp repeated missing' }
 }
 
 # -----------------------------------------------------------------------------
