@@ -2604,7 +2604,80 @@ function Invoke-AgentSessionsMode {
     if ($exitCode -ne 0) { exit $exitCode }
 }
 
-# --- TempDryRun (safe Temp cleanup dry-run, never deletes) -----------------
+# --- TempDryRun (safe Temp cleanup dry-run, never deletes) + v0.4 TempClean ---
+
+function Get-TempRootItems {
+    # Shared read-only classifier for TempDryRun and TempClean (same guards in both).
+    param([string]$RootFull, [double]$MinAgeH, [double]$LockFreshM)
+    $nowTicks = [DateTime]::UtcNow.Ticks
+    $lockFreshTicks = [long]($LockFreshM * 600000000.0)
+    $items = [System.Collections.Generic.List[object]]::new()
+    if (-not (Test-Path -LiteralPath $RootFull -PathType Container)) { return ,$items }
+    $di = [System.IO.DirectoryInfo]::new($RootFull)
+    foreach ($e in @($di.GetFileSystemInfos())) {
+        $name = $e.Name
+        if (Test-IsReparse -Entry $e) {
+            $items.Add([pscustomobject]@{ name = $name; path = $e.FullName; kind = 'file'; bytes = [long]0; files = 0; age_hours = 0.0; class = 'REPARSE_SKIPPED'; vs_installer_extract = $false })
+            continue
+        }
+        $isDir = ($e -is [System.IO.DirectoryInfo])
+        $bytes = [long]0
+        $files = 0
+        $newest = 0L
+        try { $newest = $e.LastWriteTimeUtc.Ticks } catch { $newest = 0L }
+        if (-not $isDir) {
+            try { $bytes = [long]$e.Length } catch { $bytes = 0L }
+            $files = 1
+        }
+        $hasHold = $false
+        $hasSensitive = ''
+        $hasDiag = $false
+        $freshLock = $false
+        $setupExe = $false
+        $kind = 'file'
+        if ($isDir) {
+            $kind = 'dir'
+            $stack = [System.Collections.Generic.Stack[string]]::new()
+            $stack.Push($e.FullName)
+            while ($stack.Count -gt 0) {
+                $cur = $stack.Pop()
+                $sub = @()
+                try { $sub = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) } catch { continue }
+                foreach ($s in $sub) {
+                    if (Test-IsReparse -Entry $s) { continue }
+                    if ($s -is [System.IO.DirectoryInfo]) { $stack.Push($s.FullName); continue }
+                    $len = [long]0
+                    $tk = [long]0
+                    try { $len = [long]$s.Length; $tk = $s.LastWriteTimeUtc.Ticks } catch { continue }
+                    $bytes += $len
+                    $files++
+                    if ($tk -gt $newest) { $newest = $tk }
+                    $nl = $s.Name.ToLowerInvariant()
+                    if ($script:HoldNames -contains $nl) { $hasHold = $true }
+                    if ([string]::IsNullOrEmpty($hasSensitive) -and (Test-SensitiveFile -NameLower $nl)) { $hasSensitive = $s.Name }
+                    if (Test-DiagBypassFile -Name $s.Name -Size $len) { $hasDiag = $true }
+                    if ((Test-LockLike -NameLower $nl) -and (($nowTicks - $tk) -lt $lockFreshTicks)) { $freshLock = $true }
+                    if ($nl -eq 'setup.exe') { $setupExe = $true }
+                }
+            }
+        } elseif (Test-DiagBypassFile -Name $name -Size $bytes) {
+            $hasDiag = $true
+        }
+        $ageHours = 9999.0
+        if ($newest -gt 0) { $ageHours = [math]::Round([math]::Max(0.0, ($nowTicks - $newest) / 36000000000.0), 2) }
+        $cls = 'CANDIDATE'
+        if ($hasDiag -or ($script:DiagBypassNames -contains $name.ToLowerInvariant())) { $cls = 'PROTECTED_DIAG_BYPASS' }
+        elseif ($hasHold) { $cls = 'PROTECTED_HOLD' }
+        elseif (-not [string]::IsNullOrEmpty($hasSensitive)) { $cls = 'PROTECTED_SENSITIVE' }
+        elseif ($freshLock) { $cls = 'ACTIVE_LOCK' }
+        elseif ($ageHours -lt $MinAgeH) { $cls = 'RECENT' }
+        $items.Add([pscustomobject]@{
+            name = $name; path = $e.FullName; kind = $kind; bytes = [long]$bytes; files = [int]$files
+            age_hours = [double]$ageHours; class = $cls; vs_installer_extract = [bool]($isDir -and $setupExe)
+        })
+    }
+    return ,$items
+}
 
 function Invoke-TempDryRun {
     $root = $TempRoot
@@ -2612,74 +2685,7 @@ function Invoke-TempDryRun {
     $rootFull = $root
     try { $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\') } catch { }
     $nowUtc = (Get-Date).ToUniversalTime()
-    $nowTicks = [DateTime]::UtcNow.Ticks
-    $lockFreshTicks = [long](60.0 * 600000000.0)
-    $items = [System.Collections.Generic.List[object]]::new()
-    if (Test-Path -LiteralPath $rootFull -PathType Container) {
-        $di = [System.IO.DirectoryInfo]::new($rootFull)
-        foreach ($e in @($di.GetFileSystemInfos())) {
-            $name = $e.Name
-            if (Test-IsReparse -Entry $e) {
-                $items.Add([pscustomobject]@{ name = $name; path = $e.FullName; kind = 'file'; bytes = [long]0; files = 0; age_hours = 0.0; class = 'REPARSE_SKIPPED'; vs_installer_extract = $false })
-                continue
-            }
-            $isDir = ($e -is [System.IO.DirectoryInfo])
-            $bytes = [long]0
-            $files = 0
-            $newest = 0L
-            try { $newest = $e.LastWriteTimeUtc.Ticks } catch { $newest = 0L }
-            if (-not $isDir) {
-                try { $bytes = [long]$e.Length } catch { $bytes = 0L }
-                $files = 1
-            }
-            $hasHold = $false
-            $hasSensitive = ''
-            $hasDiag = $false
-            $freshLock = $false
-            $setupExe = $false
-            $kind = 'file'
-            if ($isDir) {
-                $kind = 'dir'
-                $stack = [System.Collections.Generic.Stack[string]]::new()
-                $stack.Push($e.FullName)
-                while ($stack.Count -gt 0) {
-                    $cur = $stack.Pop()
-                    $sub = @()
-                    try { $sub = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) } catch { continue }
-                    foreach ($s in $sub) {
-                        if (Test-IsReparse -Entry $s) { continue }
-                        if ($s -is [System.IO.DirectoryInfo]) { $stack.Push($s.FullName); continue }
-                        $len = [long]0
-                        $tk = [long]0
-                        try { $len = [long]$s.Length; $tk = $s.LastWriteTimeUtc.Ticks } catch { continue }
-                        $bytes += $len
-                        $files++
-                        if ($tk -gt $newest) { $newest = $tk }
-                        $nl = $s.Name.ToLowerInvariant()
-                        if ($script:HoldNames -contains $nl) { $hasHold = $true }
-                        if ([string]::IsNullOrEmpty($hasSensitive) -and (Test-SensitiveFile -NameLower $nl)) { $hasSensitive = $s.Name }
-                        if (Test-DiagBypassFile -Name $s.Name -Size $len) { $hasDiag = $true }
-                        if ((Test-LockLike -NameLower $nl) -and (($nowTicks - $tk) -lt $lockFreshTicks)) { $freshLock = $true }
-                        if ($nl -eq 'setup.exe') { $setupExe = $true }
-                    }
-                }
-            } elseif (Test-DiagBypassFile -Name $name -Size $bytes) {
-                $hasDiag = $true
-            }
-            $ageHours = 9999.0
-            if ($newest -gt 0) { $ageHours = [math]::Round([math]::Max(0.0, ($nowTicks - $newest) / 36000000000.0), 2) }
-            $cls = 'CANDIDATE'
-            if ($hasDiag -or ($script:DiagBypassNames -contains $name.ToLowerInvariant())) { $cls = 'PROTECTED_DIAG_BYPASS' }
-            elseif ($hasHold) { $cls = 'PROTECTED_HOLD' }
-            elseif (-not [string]::IsNullOrEmpty($hasSensitive)) { $cls = 'PROTECTED_SENSITIVE' }
-            elseif ($freshLock) { $cls = 'ACTIVE_LOCK' }
-            elseif ($ageHours -lt $MinTempAgeHours) { $cls = 'RECENT' }
-            $items.Add([pscustomobject]@{
-                name = $name; path = $e.FullName; kind = $kind; bytes = [long]$bytes; files = [int]$files
-                age_hours = [double]$ageHours; class = $cls; vs_installer_extract = [bool]($isDir -and $setupExe)
-            })
-        }
-    }
+    $items = Get-TempRootItems -RootFull $rootFull -MinAgeH ([double]$MinTempAgeHours) -LockFreshM 60.0
     $candidates = @($items | Where-Object { $_.class -eq 'CANDIDATE' } | Sort-Object @{ Expression = { $_.bytes }; Descending = $true }, @{ Expression = { $_.name }; Ascending = $true })
     $others = @($items | Where-Object { $_.class -ne 'CANDIDATE' } | Sort-Object @{ Expression = { $_.bytes }; Descending = $true }, @{ Expression = { $_.name }; Ascending = $true })
     $ordered = [System.Collections.Generic.List[object]]::new()
