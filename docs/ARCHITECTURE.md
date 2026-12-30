@@ -380,7 +380,7 @@ python3 -B cleaner_core.py duplicates --root ~/Projects --min-mb 100
 | `docs/ARCHITECTURE.md` | this document — design, safety contract, benchmark, verification matrix |
 | `win-sweep.ps1` | Windows PowerShell 5.1/7 single file (Status/Memory/Watch/Scan/Clean/GenCommands, UTF-8 BOM + CRLF, zero external dependencies) |
 | `cleaner_core.py` | Python stdlib reference implementation + CLI (scan, classify, guards, snapshot, delta, quarantine, duplicates, memory parser, PS command generator) |
-| `test_cleaner_core.py` | 106 unittest cases (real git repositories and real temp files; 53 v0.1 + 53 v0.2) |
+| `test_cleaner_core.py` | 132 unittest cases (real git repositories and real temp files; 53 v0.1 + 53 v0.2 + 26 v0.3) |
 | `benchmark_cleaner.py` | builds a synthetic messy laptop → measures scan/delta/duplicates → removes its temp folder |
 | `AGENT_CLEANUP_SNIPPET.md` | 12-line prevention rule for Codex `AGENTS.md` / Claude Code `CLAUDE.md` |
 
@@ -450,5 +450,54 @@ limit. `-WhatIf` prints the plan; `-UninstallTask` removes the task. Logs: `%LOC
 `.github/workflows/windows-ci.yml` (source: `scripts/windows-ci.workflow.yml`; the app connection cannot push
 workflow files, so the owner creates it once on GitHub web) runs `scripts/ci-windows.ps1` on `windows-latest`:
 PowerShell 5.1 version + parse check, every mode in a fresh `powershell.exe` child, the v0.2 modes, the
-hidden-run.vbs launcher, `InstallTask -WhatIf`, ArchiveVerify PASS and tampered FAIL, then Python unittest (106)
+hidden-run.vbs launcher, `InstallTask -WhatIf`, ArchiveVerify PASS and tampered FAIL, then Python unittest (132)
 and py_compile.
+
+
+## 14. v0.3 addendum (2026-12-31) — AgentSessions (.claude / .codex) + harvested telemetry
+
+### 14.1 `-Mode AgentSessions` (alias `-Mode ClaudeProjects`; `cleaner_core.py agent-sessions`)
+- **Dry-run is default.** Deletion happens only with `-Apply` (and not with `-WhatIf`). `-KeepDays` default 7;
+  `-ProjectFilter <glob>` (default `*`) filters Claude project folders; `-Providers claude,codex` (default both).
+- **Claude** (`%USERPROFILE%\.claude\projects\<project>\`):
+  - Candidates: stale `.jsonl` session transcripts (mtime older than `-KeepDays`) and stale cache directories
+    (`cache`, `.cache`, `caches`, `__pycache__`, `.tmp`, `tmp`) whose newest mtime is older than `-KeepDays`
+    and which contain no protected file.
+  - Hard-protected (never candidates): `CLAUDE.md`, `settings*.json`, `memory.md`, any `*memory*.md/json/txt`,
+    and files under `memory/` or `memories/`; recent sessions (`< -KeepDays`) are never candidates.
+- **Codex** (`%USERPROFILE%\.codex\`):
+  - Safe stale targets: `.tmp`, `archived_sessions`, `cache`, `sessions`, `log`, `tmp`. Units (files or dirs)
+    are topmost stale units — a stale top-level dir is one candidate; a mixed dir is walked and only stale
+    children become candidates.
+  - **Report-only (never auto-deleted, even with `-Apply`)**: `.chatgpt-projects` — top subfolders with files,
+    bytes/MiB, and latest write time (`report_only_totals` + `report_only` rows).
+  - **Hard-protected (never touched/opened/hashed)**: `packages`, `plugins`, `.sandbox-bin`, `.sandbox`,
+    `.sandbox-secrets`, `sqlite`, `skills`, `memories`, `memories_v2`, `attachments`, `dictation-history`,
+    `auth.json`, `config.toml`, `AGENTS.md`, `instructions.md`, `rules`.
+- **Archive verification**: with `-Apply -ArchiveTo <zip>`, every candidate file is archived under
+  `claude/...` or `codex/...`; the ZIP is reopened and each member's byte length + SHA-256 is compared against
+  the pre-archive source hash. Only when verified does deletion proceed; the archive SHA-256 is reported.
+  On verification failure nothing is deleted, `archive.verified=false`, and exit code is 2.
+- **Reparse safety**: symlinks/junctions are skipped (never followed, never deleted).
+- **Python parity**: `analyze_agent_sessions`, `execute_agent_sessions`, `render_agent_sessions_report`,
+  same constants (`CLAUDE_CACHE_DIR_NAMES`, `CODEX_SAFE_TARGETS`, `CODEX_HARD_PROTECTED`), same field names.
+
+### 14.2 Harvested from `LEGACY_MONITORS_BACKUP_20261231.zip`
+- **Atomic write `.tmp` leak fix**: `Write-TextFileAtomic` now writes `Path.<guid>.tmp`, replaces with
+  `[IO.File]::Replace(tmp, dest, backup)` and deletes both `.tmp` and `.replace-backup` in `finally` — a failed
+  Replace (e.g. destination locked) leaves no temp files. `Save-SweepSnapshot` and monitor status/history use it.
+  Python `save_snapshot` already cleans its `tempfile` in `finally` (regression test added).
+- **Brave Service Worker Cache**: new `StorageMonitor` target `brave_sw_cache` (limit 5.0 GiB) plus
+  `Status`/`Scan` highlight `brave_sw_cache` — warns when `> -BraveCacheWarnGiB` (default 5 GiB).
+- **VS Temp repeated installer folders**: `Status`/`Scan` highlight `vs_temp` counts top-level `%TEMP%`
+  folders containing `setup.exe` (or named `VS`); `repeated=true` and `warn=true` (`REPEATED_EXTRACTION`)
+  when 2+ folders exist or total ≥ `-VSTempWarnGiB` (default 0.5 GiB). Stat only; never deletes.
+- Python parity: `analyze_storage_highlights`, `render_storage_highlights`, CLI `highlights`.
+
+### 14.3 Tests and CI
+- Python: 132 unittest cases (26 new: AgentSessions dry-run/keep-days/filter/hard-protected/auth.json never
+  opened/report-only/archive SHA-256/verify-failure/CLI/atomic snapshot cleanup + highlights).
+- Windows CI (`scripts/ci-windows.ps1`): AgentSessions fixture (mock `.claude`/`.codex` trees): dry-run text +
+  JSON counts, `-KeepDays 60`, `-Providers claude -ProjectFilter *alpha*`, `ClaudeProjects` alias, `-ArchiveTo`
+  dry-run no zip, `-Apply -ArchiveTo` SHA-256 verify + deletion, `-Apply` without archive, locked-destination
+  atomic-write `.tmp` cleanup, Status/Scan highlights, StorageMonitor Brave SW target.

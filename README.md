@@ -7,6 +7,7 @@
 - Dry-run by default. Recycle Bin or reversible quarantine only. A hard `NEVER_TOUCH` list.
 - A 12-line drop-in contract for `AGENTS.md` / `CLAUDE.md`, so the sprawl does not happen in the first place.
 - **v0.2.0**: read-only `StorageMonitor v2.1`, `MemoryMonitor v1.2` (`MemoryTrend` / `Orphans`), `ArchiveVerify` (Drive ZIP/SHA-256 round-trip), `TempDryRun`, the `DiagOutputDir` bypass guard, and a windowless opt-in scheduled-task wrapper.
+- **v0.3.0**: unified **`-Mode AgentSessions`** (Claude `\.claude\projects\*` + Codex `\.codex`, dry-run default, `-Apply` only, `-KeepDays`, `-ProjectFilter`, `-ArchiveTo <zip>` with SHA-256 verification before any deletion, `.chatgpt-projects` report-only, hard-protected `auth.json`/config/skills never opened), plus harvested telemetry: **Brave Service Worker Cache (>5 GiB warning)**, **VS Temp repeated installer folders (`REPEATED_EXTRACTION`)** in `Status`/`Scan`/`StorageMonitor`, and atomic writes that never leak `.tmp` files on a failed `[IO.File]::Replace`.
 
 > **v0.2.0 status — real Windows first run (2026-12-30, Windows 11, Windows PowerShell 5.1.26100).**
 > The first real run (`-Mode Scan -Roots "$env:USERPROFILE\Downloads"`) passed: `98.2 GB · 399 files · 0.16s`. `-Mode Status` and `-Mode Memory` crashed with `System.ArgumentException: 인수 형식이 일치하지 않습니다` — that was PowerShell/PowerShell#27558 (`@(New-Object List[object])` in PS 5.1) and is fixed in `52f5421`; `Clean` now always prints a heading and a `No reclaimable candidates (0 B).` summary (`c79a40c`). Every mode is exercised on `windows-latest` with Windows PowerShell 5.1 by `.github/workflows/windows-ci.yml` → `scripts/ci-windows.ps1` (source of the workflow file: `scripts/windows-ci.workflow.yml`, because the app connection cannot push workflow files).
@@ -99,10 +100,46 @@ Task transparency: `WinSweep-StorageMonitor` runs daily at 12:00 and `WinSweep-M
 Logs live in `%LOCALAPPDATA%\WinSweep\monitor`. Remove a task with `-UninstallTask` or
 `schtasks /Delete /TN "WinSweep-MemoryTrend" /F`.
 
+### v0.3 AgentSessions (.claude / .codex session cleanup)
+
+```powershell
+# 1) DRY-RUN (default, deletes NOTHING) — Claude + Codex, keep sessions newer than 7 days
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\kimwo\win-sweep\win-sweep.ps1 -Mode AgentSessions `
+  -ClaudeRoot "C:\Users\kimwo\.claude" -CodexRoot "C:\Users\kimwo\.codex" -KeepDays 7
+
+# 2) Structured JSON for review / automation
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\kimwo\win-sweep\win-sweep.ps1 -Mode AgentSessions `
+  -ClaudeRoot "C:\Users\kimwo\.claude" -CodexRoot "C:\Users\kimwo\.codex" -KeepDays 7 -Json
+
+# 3) One provider only / Claude alias / project glob filter
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\kimwo\win-sweep\win-sweep.ps1 -Mode ClaudeProjects
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\kimwo\win-sweep\win-sweep.ps1 -Mode AgentSessions -Providers claude -ProjectFilter "*dispatch*"
+
+# 4) REAL delete: archive to ZIP -> SHA-256 round-trip verify -> only then delete stale candidates
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\kimwo\win-sweep\win-sweep.ps1 -Mode AgentSessions `
+  -ClaudeRoot "C:\Users\kimwo\.claude" -CodexRoot "C:\Users\kimwo\.codex" -KeepDays 7 `
+  -ArchiveTo "C:\Users\kimwo\AppData\Local\WinSweep\archives\agent-sessions.zip" -Apply
+```
+
+- **Claude** (`%USERPROFILE%\.claude\projects\<project>\`): targets stale `.jsonl` session transcripts and stale cache dirs (`cache`, `.cache`, `caches`, `__pycache__`, `.tmp`, `tmp`) only. HARD PROTECT: `CLAUDE.md`, `settings*.json`, memory files/dirs, and every session newer than `-KeepDays`.
+- **Codex** (`%USERPROFILE%\.codex\`): safe stale targets `.tmp`, `archived_sessions`, `cache`, `sessions` (older than `-KeepDays`), `log`, `tmp` (older than `-KeepDays`).
+- **REPORT-ONLY (never auto-deleted)**: `.chatgpt-projects` — top subfolders with file counts, MiB, latest write time.
+- **HARD PROTECTED (never touched, never opened, never hashed)**: `packages`, `plugins`, `.sandbox-bin`, `.sandbox`, `.sandbox-secrets`, `sqlite`, `skills`, `memories`, `memories_v2`, `attachments`, `dictation-history`, `auth.json`, `config.toml`, `AGENTS.md`, `instructions.md`, `rules`.
+- `-Apply` without `-ArchiveTo` deletes stale candidates directly; with `-ArchiveTo` the ZIP must verify (member bytes + SHA-256, archive SHA-256 reported) or nothing is deleted and exit code is 2. `-WhatIf` forces dry-run.
+
+### Harvested highlights in Status / Scan (v0.3)
+
+`-Mode Status` and `-Mode Scan` now print (and include in `-Json` under `highlights`):
+
+- **Brave Service Worker Cache** — `%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data\Default\Service Worker\CacheStorage` — `[SIZE_LIMIT WARNING]` when larger than `-BraveCacheWarnGiB` (default 5 GiB; also a `StorageMonitor` target).
+- **VS Temp** — repeated Visual Studio installer extraction folders under `%TEMP%` — `[REPEATED_EXTRACTION WARNING]` when 2+ installer folders exist (`-VSTempWarnGiB` default 0.5 GiB also warns).
+
+Atomic writes (`Write-TextFileAtomic`, snapshots, monitor status/history) now use a unique temp name and delete it in `finally` when `[IO.File]::Replace` fails — no `.tmp` leak (root cause found in `LEGACY_MONITORS_BACKUP_20261231`: MemoryMonitor left 76 `.tmp` files). `-TempRoot` / `-BraveUserData` override the folders for testing.
+
 ### Any OS — Python 3.10+ reference core (no dependencies)
 
 ```bash
-python3 -B -m unittest -v test_cleaner_core.py          # 106 tests
+python3 -B -m unittest -v test_cleaner_core.py          # 132 tests
 python3 -B benchmark_cleaner.py                          # synthetic benchmark (temp tree removed on exit)
 
 python3 -B cleaner_core.py scan --root ~/Projects --snapshot-dir ~/.win_sweep/snapshots
@@ -118,6 +155,12 @@ python3 -B cleaner_core.py memory-trend --samples ~/.win_sweep/memory-samples.js
 python3 -B cleaner_core.py orphans --file processes.json
 python3 -B cleaner_core.py archive-verify --bundle <bundle-dir> [--drive <drive-copy-dir>]
 python3 -B cleaner_core.py temp-dryrun --temp-root /tmp
+
+# v0.3 AgentSessions (dry-run default; --apply deletes, --archive-to verifies SHA-256 first)
+python3 -B cleaner_core.py agent-sessions --claude-root ~/.claude --codex-root ~/.codex --keep-days 7 --json
+python3 -B cleaner_core.py agent-sessions --providers claude --project-filter "*dispatch*"
+python3 -B cleaner_core.py agent-sessions --apply --archive-to /tmp/agent-sessions.zip --json
+python3 -B cleaner_core.py highlights --temp-root /tmp --json   # Brave SW Cache + VS Temp
 ```
 
 ## Modes (`win-sweep.ps1`)
@@ -135,10 +178,14 @@ python3 -B cleaner_core.py temp-dryrun --temp-root /tmp
 | `Orphans` | v0.2 orphan process report (parent PID gone; `stockfish*` flagged HIGH). Report only — never kills. |
 | `ArchiveVerify` | v0.2 retired-folder archive verifier: `SHA256.txt` archive hash, ZIP member SHA-256/bytes against `FileManifest-SHA256.csv` (tar.gz: archive hash + member list), optional `-DriveDir` copy parity. Exit code 2 on FAIL. Read-only. |
 | `TempDryRun` | v0.2 safe Temp cleanup dry-run: classifies top-level entries (`CANDIDATE` / `RECENT` / `PROTECTED_DIAG_BYPASS` / `PROTECTED_HOLD` / `PROTECTED_SENSITIVE` / `ACTIVE_LOCK` / `REPARSE_SKIPPED`). Never deletes. |
+| `AgentSessions` | v0.3 Claude + Codex session cleanup. **DRY-RUN default**; `-Apply` deletes only stale candidates (`-KeepDays 7` default), `-ArchiveTo <zip>` creates + SHA-256-verifies a ZIP before deleting. `.chatgpt-projects` is report-only; `auth.json`, config, skills, memories, rules are hard-protected and never opened. |
+| `ClaudeProjects` | v0.3 alias for `-Mode AgentSessions -Providers claude`. |
 
 New v0.2 parameters: `-MonitorDir` (default `%LOCALAPPDATA%\WinSweep\monitor`), `-ArchiveDir`, `-DriveDir`, `-TempRoot`,
 `-TempLimitGiB 2.0`, `-GrowthLimitGiB 0.5`, `-RetentionDays 30`, `-MemoryRetentionDays 14`, `-LowDiskFreeGiB 100`,
 `-HighMemoryPercent 80`, `-MinTempAgeHours 24`, `-Quiet`, `-InstallTask`, `-UninstallTask`.
+v0.3 parameters: `-Providers claude,codex`, `-ProjectFilter <glob>`, `-KeepDays 7`, `-ArchiveTo <zip>`, `-ClaudeRoot`,
+`-CodexRoot`, `-BraveUserData`, `-BraveCacheWarnGiB 5.0`, `-VSTempWarnGiB 0.5`.
 
 Memory alert thresholds (`win-sweep.ps1` `Resolve-MemoryAlerts` ≡ `cleaner_core.py analyze_memory_snapshot`):
 `CRITICAL` only when RAM used ≥ 85% (`-CritUsedPercent`) or free < 4 GiB (`-CritFreeGiB`); `WARN` when used ≥ 70%

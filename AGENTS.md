@@ -5,7 +5,7 @@ Operating rules for every agent (Claude, Codex, GPT, Gemini, local models, human
 ## What this repository is
 
 - `win-sweep.ps1` — single-file Windows tool, Windows PowerShell 5.1+ / PowerShell 7+, zero external modules.
-  Modes: `Status`, `Memory`, `Scan`, `Clean`, `Watch`, `GenCommands`, and v0.2 `StorageMonitor`, `MemoryTrend`, `Orphans`, `ArchiveVerify`, `TempDryRun`.
+  Modes: `Status`, `Memory`, `Scan`, `Clean`, `Watch`, `GenCommands`, v0.2 `StorageMonitor`, `MemoryTrend`, `Orphans`, `ArchiveVerify`, `TempDryRun`, and v0.3 `AgentSessions` (alias `ClaudeProjects`).
 - `cleaner_core.py` — Python 3.10+ standard-library reference core with the same classification and safety rules; `test_cleaner_core.py` is its unittest suite.
 - `scripts/ci-windows.ps1` — Windows CI driver (runs every mode in a fresh `powershell.exe` 5.1 child on `windows-latest` + Python unittest).
 - `scripts/hidden-run.vbs` — windowless launcher used only by the opt-in `-InstallTask` scheduled tasks.
@@ -36,7 +36,7 @@ Read ONLY the rule slice that matches the task through `HARNESS_INDEX.json` (`ro
 - **DiagOutputDir bypass sentinels**: an extension-less 0-byte file (for example `DiagOutputDir`, `RdClientAutoTrace`) is NEVER_TOUCH, and so is any folder that contains one. Keep `win-sweep.ps1` (`Test-DiagBypassFile` + `DIAG_BYPASS_SENTINEL`) and `cleaner_core.py` (`is_diag_bypass_file`) in parity.
 - **Rule parity**: `win-sweep.ps1` and `cleaner_core.py` carry the same rules. Change both and their tests in the same commit series.
 - **Ponytail**: standard library only, no new external dependencies; reuse before adding; delete what you no longer use.
-- **Test counts**: `python -B -m unittest -v test_cleaner_core.py` (106 tests at v0.2) never goes down; new guards need a test.
+- **Test counts**: `python -B -m unittest -v test_cleaner_core.py` (132 tests at v0.3) never goes down; new guards need a test.
 
 ## Verification commands
 
@@ -51,3 +51,6 @@ gh run list -R WhoSia/win-sweep --limit 3
 - Give the owner PowerShell commands they can paste as-is.
 - Never register a scheduled task automatically. Only an explicit `-InstallTask` (StorageMonitor or MemoryTrend) registers `WinSweep-StorageMonitor` (daily 12:00) or `WinSweep-MemoryTrend` (every 5 min) running `wscript.exe //B //NoLogo scripts\hidden-run.vbs <Mode> -Quiet`; `-WhatIf` prints the plan; `-UninstallTask` removes it. Always print the `schtasks` line, the log folder and the one-line uninstall.
 - Never auto-delete, auto-kill or auto-clean memory. Report only; the owner decides.
+- **AgentSessions (v0.3) safety**: dry-run default; delete only when `-Apply` is passed. `.chatgpt-projects` is report-only and must never be auto-deleted. Codex hard-protected names (`auth.json`, `config.toml`, `AGENTS.md`, `instructions.md`, `rules`, `skills`, `memories`, `memories_v2`, `packages`, `plugins`, `.sandbox*`, `sqlite`, `attachments`, `dictation-history`) are never candidates and their contents are never opened, read, or hashed into logs. Claude `CLAUDE.md`, `settings*.json`, memory files, and sessions newer than `-KeepDays` are hard-protected. With `-ArchiveTo <zip>`, the SHA-256 round-trip verification must pass before any deletion; on verification failure delete nothing and exit 2.
+- **Atomic writes**: temp files (`.tmp`, `.replace-backup`) are created with a unique suffix and always removed in `finally` when `[IO.File]::Replace` fails.
+- **Telemetry highlights**: `Status`/`Scan` surface Brave Service Worker Cache (>5 GiB warning) and VS Temp repeated installer folders (`REPEATED_EXTRACTION`); keep the Python (`analyze_storage_highlights`, `brave_sw_cache` target) and PowerShell (`Get-StorageHighlights`) rules in parity.
