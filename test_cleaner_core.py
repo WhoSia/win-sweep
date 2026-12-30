@@ -49,29 +49,38 @@ def write_text(path: str, text: str) -> str:
     return write_bytes(path, text.encode("utf-8"))
 
 
+def _set_mtime(path: str, t: float) -> None:
+    """Best-effort utime for aged test fixtures.
+
+    On Windows ``os.utime(..., follow_symlinks=False)`` raises NotImplementedError
+    (cpython#90648), so use the plain call for real files/folders there; symlinks
+    are left untouched.
+    """
+    if os.path.islink(path):
+        try:
+            os.utime(path, (t, t), follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            pass
+        return
+    try:
+        os.utime(path, (t, t))
+    except OSError:
+        pass
+
+
 def age_tree(path: str, hours: float, now: float | None = None) -> None:
     """Set every mtime in the tree (files and folders) to now - hours."""
     now = time.time() if now is None else now
     t = now - hours * 3600.0
     for dirpath, dirnames, filenames in os.walk(path, topdown=False):
         for fn in filenames:
-            fp = os.path.join(dirpath, fn)
-            try:
-                os.utime(fp, (t, t), follow_symlinks=False)
-            except (OSError, NotImplementedError):
-                pass
+            _set_mtime(os.path.join(dirpath, fn), t)
         for d in dirnames:
             dp = os.path.join(dirpath, d)
             if os.path.islink(dp):
                 continue
-            try:
-                os.utime(dp, (t, t), follow_symlinks=False)
-            except (OSError, NotImplementedError):
-                pass
-    try:
-        os.utime(path, (t, t), follow_symlinks=False)
-    except (OSError, NotImplementedError):
-        pass
+            _set_mtime(dp, t)
+    _set_mtime(path, t)
 
 
 def git(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
