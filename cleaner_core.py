@@ -1050,9 +1050,31 @@ def find_large_duplicates(roots: Iterable[str], *, min_size: int = 100 * 1024 * 
 # 8. Memory report analysis (parser for win-sweep.ps1 -Mode Memory -Json output)
 # ---------------------------------------------------------------------------
 
+# Memory Compression is the Windows kernel's own page-compression worker (typically a
+# multi-GB working set with ~6 MB private and 0 s CPU). It is normal system behaviour,
+# never a runaway process: report it under the informational `Kernel Compression`
+# category instead of raising RUNAWAY_PROCESS (parity: win-sweep.ps1 Resolve-MemoryAlerts).
+KERNEL_COMPRESSION_NAMES = {"memory compression"}
+
+
 def analyze_memory_snapshot(snap: dict, *, runaway_mb: float = 2048.0,
                             wsl_warn_mb: float = 1024.0,
-                            warn_free_percent: float = 10.0) -> dict:
+                            warn_free_percent: float = 10.0,
+                            warn_used_percent: float = 70.0,
+                            crit_used_percent: float = 85.0,
+                            warn_free_gib: float = 8.0,
+                            crit_free_gib: float = 4.0) -> dict:
+    """Analyze a win-sweep.ps1 -Mode Memory -Json snapshot.
+
+    Status thresholds (recalibrated 2026-12-30):
+      CRITICAL  used >= crit_used_percent (85%) OR free < crit_free_gib (4 GiB)
+      WARN      used >= warn_used_percent (70%) OR free < warn_free_gib (8 GiB)
+                (any alert - LOW_MEMORY, RUNAWAY_PROCESS, AI_DEV_GROUP_HIGH,
+                 WSL_MEMORY - also lifts OK to WARN, but never to CRITICAL)
+      OK        otherwise, with no alerts
+    `Memory Compression` is reported as informational `Kernel Compression`, not as
+    RUNAWAY_PROCESS.
+    """
     total_mb = float(snap.get("total_mb", 0.0) or 0.0)
     free_mb = float(snap.get("free_mb", 0.0) or 0.0)
     used_mb = float(snap.get("used_mb", total_mb - free_mb) or 0.0)
@@ -1069,11 +1091,25 @@ def analyze_memory_snapshot(snap: dict, *, runaway_mb: float = 2048.0,
 
     top_processes = list(snap.get("top_processes") or [])
     runaway_procs = []
+    kernel_compression: list[dict] = []
     for p in top_processes:
         ws = float(p.get("working_set_mb", 0.0) or 0.0)
         if ws >= runaway_mb:
-            runaway_procs.append(p)
-            alerts.append(f"RUNAWAY_PROCESS: {p.get('name', '?')} (PID {p.get('pid', '?')}) {ws:.0f} MB")
+            pname = str(p.get("name", "?"))
+            if pname.lower() in KERNEL_COMPRESSION_NAMES:
+                kc = {
+                    "category": "Kernel Compression",
+                    "name": pname,
+                    "pid": p.get("pid", "?"),
+                    "working_set_mb": ws,
+                }
+                for extra in ("private_mb", "cpu_s"):
+                    if extra in p:
+                        kc[extra] = p.get(extra)
+                kernel_compression.append(kc)
+            else:
+                runaway_procs.append(p)
+                alerts.append(f"RUNAWAY_PROCESS: {pname} (PID {p.get('pid', '?')}) {ws:.0f} MB")
 
     groups_raw = snap.get("groups_mb") or {}
     groups: list[dict] = []
@@ -1103,16 +1139,21 @@ def analyze_memory_snapshot(snap: dict, *, runaway_mb: float = 2048.0,
         names = ", ".join(g["name"] for g in ai_dev_high[:4])
         suggestions.append(f"Large dev/AI process group ({names}) - close idle sessions/terminals or check PIDs with `-Mode Memory -Top 15`")
 
-    if len(alerts) == 0:
-        status = "OK"
-    elif free_pct < warn_free_percent / 2 or any(a.startswith("RUNAWAY") for a in alerts):
-        status = "CRITICAL"
+    free_gib = free_mb / 1024.0
+    if used_pct >= crit_used_percent or free_gib < crit_free_gib:
+        pressure = "CRITICAL"
+    elif used_pct >= warn_used_percent or free_gib < warn_free_gib:
+        pressure = "WARN"
     else:
+        pressure = "OK"
+    status = pressure
+    if status == "OK" and alerts:
         status = "WARN"
 
     return {
         "timestamp": snap.get("timestamp", ""),
         "status": status,
+        "pressure": pressure,
         "total_mb": total_mb,
         "free_mb": free_mb,
         "used_mb": used_mb,
@@ -1121,9 +1162,19 @@ def analyze_memory_snapshot(snap: dict, *, runaway_mb: float = 2048.0,
         "commit_limit_mb": snap.get("commit_limit_mb"),
         "alerts": alerts,
         "suggestions": suggestions,
+        "kernel_compression": kernel_compression,
         "top_groups": groups[:10],
         "runaway_processes": runaway_procs,
         "wsl_warn": wsl_seen,
+        "thresholds": {
+            "warn_used_percent": warn_used_percent,
+            "crit_used_percent": crit_used_percent,
+            "warn_free_gib": warn_free_gib,
+            "crit_free_gib": crit_free_gib,
+            "runaway_mb": runaway_mb,
+            "wsl_warn_mb": wsl_warn_mb,
+            "warn_free_percent": warn_free_percent,
+        },
     }
 
 
@@ -1134,12 +1185,20 @@ def render_memory_report(analysis: dict) -> str:
     lines.append(f"RAM: used {analysis['used_mb']:.0f} MB / {analysis['total_mb']:.0f} MB "
                  f"({analysis['used_percent']:.1f}%) · free {analysis['free_mb']:.0f} MB")
     if analysis.get("commit_mb") is not None and analysis.get("commit_limit_mb") is not None:
-        lines.append(f"Commit: {analysis['commit_mb']:.0f} / {analysis['commit_limit_mb']:.0f} MB")
+        limit = float(analysis["commit_limit_mb"])
+        commit_pct = (float(analysis["commit_mb"]) / limit * 100.0) if limit > 0 else 0.0
+        lines.append(f"Commit: {analysis['commit_mb']:.0f} / {analysis['commit_limit_mb']:.0f} MB ({commit_pct:.1f}%)")
     if analysis["top_groups"]:
         top = ", ".join(f"{g['name']} {g['working_set_mb']:.0f} MB" for g in analysis["top_groups"][:6])
         lines.append(f"Top groups: {top}")
     for a in analysis["alerts"]:
         lines.append(f"  ! {a}")
+    for k in analysis.get("kernel_compression") or []:
+        priv = k.get("private_mb")
+        priv_txt = f" (private {float(priv):.0f} MB)" if isinstance(priv, (int, float)) else ""
+        lines.append(f"  i [Kernel Compression] {k.get('name', '?')} (PID {k.get('pid', '?')}) "
+                     f"{float(k.get('working_set_mb', 0.0)):.0f} MB working set{priv_txt} - Windows kernel "
+                     f"memory compression (informational, not a runaway process)")
     for s in analysis["suggestions"]:
         lines.append(f"  -> {s}")
     if not analysis["alerts"]:
@@ -2492,7 +2551,11 @@ def _cmd_gen_cmds(args: argparse.Namespace) -> int:
 def _cmd_memory(args: argparse.Namespace) -> int:
     with open(args.file, "r", encoding="utf-8-sig") as fh:
         snap = json.load(fh)
-    analysis = analyze_memory_snapshot(snap, runaway_mb=args.runaway_mb, warn_free_percent=args.warn_free)
+    analysis = analyze_memory_snapshot(
+        snap, runaway_mb=args.runaway_mb, warn_free_percent=args.warn_free,
+        warn_used_percent=args.warn_used, crit_used_percent=args.crit_used,
+        warn_free_gib=args.warn_free_gib, crit_free_gib=args.crit_free_gib,
+    )
     if args.json:
         print(json.dumps(analysis, ensure_ascii=False))
     else:
@@ -2632,6 +2695,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     m.add_argument("--file", required=True)
     m.add_argument("--runaway-mb", type=float, default=2048.0)
     m.add_argument("--warn-free", type=float, default=10.0)
+    m.add_argument("--warn-used", type=float, default=70.0)
+    m.add_argument("--crit-used", type=float, default=85.0)
+    m.add_argument("--warn-free-gib", type=float, default=8.0)
+    m.add_argument("--crit-free-gib", type=float, default=4.0)
     m.add_argument("--json", action="store_true")
     m.set_defaults(func=_cmd_memory)
 

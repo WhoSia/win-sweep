@@ -870,10 +870,21 @@ class MemoryParserTests(unittest.TestCase):
     def _normal(self) -> dict:
         return {
             "timestamp": "2026-12-26T13:10:00+09:00",
-            "total_mb": 16384.0, "free_mb": 8000.0, "used_mb": 8384.0, "used_percent": 51.2,
+            "total_mb": 16384.0, "free_mb": 9500.0, "used_mb": 6884.0, "used_percent": 42.0,
             "commit_mb": 9000.0, "commit_limit_mb": 22500.0,
             "top_processes": [{"name": "msedge", "pid": 1, "working_set_mb": 800.0}],
             "groups_mb": {"node": 900.0, "msedge": 1500.0, "vmmemWSL": 300.0},
+        }
+
+    def _simple(self, used_percent: float, free_mb: float, *, total_mb: float = 16384.0,
+                top_processes=None, groups_mb=None) -> dict:
+        return {
+            "timestamp": "2026-12-30T23:56:28+09:00",
+            "total_mb": total_mb, "free_mb": free_mb,
+            "used_mb": total_mb - free_mb, "used_percent": used_percent,
+            "commit_mb": 9000.0, "commit_limit_mb": 22500.0,
+            "top_processes": top_processes or [],
+            "groups_mb": groups_mb or {},
         }
 
     def test_memory_critical_alerts_and_wsl_suggestion(self):
@@ -900,7 +911,75 @@ class MemoryParserTests(unittest.TestCase):
         self.assertIn("win-sweep Memory [CRITICAL]", text)
         self.assertIn("RAM:", text)
         self.assertIn("wsl --shutdown", text)
-        self.assertIn("Commit:", text)
+        self.assertIn("Commit: 18200 / 22500 MB (80.9%)", text)
+
+    def test_memory_compression_is_kernel_compression_not_runaway(self):
+        # Real Windows log (2026-12-30): RAM 65.1% used, free 11231 MB,
+        # Memory Compression 2465 MB (private 6 MB, CPU 0s) flagged as RUNAWAY_PROCESS + CRITICAL.
+        snap = self._simple(
+            65.1, 11231.0, total_mb=31744.0,
+            top_processes=[
+                {"name": "Memory Compression", "pid": 3788, "working_set_mb": 2465.0, "private_mb": 6.0, "cpu_s": 0.0},
+                {"name": "brave", "pid": 19172, "working_set_mb": 1073.0, "private_mb": 800.0, "cpu_s": 45.0},
+            ],
+            groups_mb={"brave": 4610.0, "Memory Compression": 2465.0, "svchost": 1915.0},
+        )
+        a = analyze_memory_snapshot(snap)
+        self.assertEqual(a["status"], "OK")
+        self.assertEqual(a["pressure"], "OK")
+        self.assertEqual(a["alerts"], [])
+        self.assertEqual(a["runaway_processes"], [])
+        self.assertEqual(len(a["kernel_compression"]), 1)
+        kc = a["kernel_compression"][0]
+        self.assertEqual(kc["category"], "Kernel Compression")
+        self.assertEqual(kc["name"], "Memory Compression")
+        self.assertEqual(kc["pid"], 3788)
+        self.assertEqual(kc["working_set_mb"], 2465.0)
+        self.assertEqual(kc["private_mb"], 6.0)
+        text = render_memory_report(a)
+        self.assertIn("win-sweep Memory [OK]", text)
+        self.assertIn("[Kernel Compression] Memory Compression (PID 3788) 2465 MB working set (private 6 MB)", text)
+        self.assertNotIn("RUNAWAY_PROCESS", text)
+
+    def test_memory_thresholds_warn_band(self):
+        # used >= 70% (free still above 8 GiB) -> WARN
+        a = analyze_memory_snapshot(self._simple(72.0, 9175.0, total_mb=32768.0))
+        self.assertEqual(a["pressure"], "WARN")
+        self.assertEqual(a["status"], "WARN")
+        self.assertEqual(a["alerts"], [])
+        # free < 8 GiB (used below 70%) -> WARN
+        a = analyze_memory_snapshot(self._simple(60.0, 6554.0))
+        self.assertEqual(a["pressure"], "WARN")
+        self.assertEqual(a["status"], "WARN")
+        self.assertEqual(a["alerts"], [])
+
+    def test_memory_thresholds_critical_band(self):
+        # used >= 85% (free still above 4 GiB) -> CRITICAL even with no alerts
+        a = analyze_memory_snapshot(self._simple(85.4, 4784.0, total_mb=32768.0))
+        self.assertEqual(a["pressure"], "CRITICAL")
+        self.assertEqual(a["status"], "CRITICAL")
+        self.assertEqual(a["alerts"], [])
+        # free < 4 GiB (used below 85%) -> CRITICAL
+        a = analyze_memory_snapshot(self._simple(78.0, 3604.0))
+        self.assertEqual(a["pressure"], "CRITICAL")
+        self.assertEqual(a["status"], "CRITICAL")
+
+    def test_memory_runaway_process_warns_but_is_not_critical_by_itself(self):
+        snap = self._simple(60.0, 13107.0, total_mb=32768.0,
+                            top_processes=[{"name": "node", "pid": 42, "working_set_mb": 2600.0}])
+        a = analyze_memory_snapshot(snap)
+        self.assertEqual(a["pressure"], "OK")
+        self.assertEqual(a["status"], "WARN")
+        self.assertEqual(len(a["runaway_processes"]), 1)
+        self.assertTrue(any(x.startswith("RUNAWAY_PROCESS: node (PID 42) 2600 MB") for x in a["alerts"]))
+
+    def test_memory_thresholds_are_overridable(self):
+        snap = self._simple(72.0, 9175.0, total_mb=32768.0)
+        a = analyze_memory_snapshot(snap, warn_used_percent=75.0, crit_used_percent=90.0)
+        self.assertEqual(a["pressure"], "OK")
+        self.assertEqual(a["status"], "OK")
+        self.assertEqual(a["thresholds"]["warn_used_percent"], 75.0)
+        self.assertEqual(a["thresholds"]["crit_used_percent"], 90.0)
 
 
 # ---------------------------------------------------------------------------
