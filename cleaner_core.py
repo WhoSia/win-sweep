@@ -533,6 +533,27 @@ def _gitdir_link_broken(git_file: str) -> bool:
     return not os.path.exists(os.path.normpath(target))
 
 
+def _match_scan_node(path: str, nodes: dict[str, DirNode]) -> Optional[str]:
+    """Find the scan node key for a path reported by git.
+
+    On Windows `git worktree list` prints forward-slash, canonical (long) paths while
+    the scan keys come from os.path.abspath of the possibly-short path, so compare
+    case-insensitively and by realpath as a fallback.
+    """
+    cand = os.path.abspath(path)
+    if cand in nodes:
+        return cand
+    nc = os.path.normcase(cand)
+    for k in nodes:
+        if os.path.normcase(k) == nc:
+            return k
+    rp = os.path.normcase(os.path.realpath(cand))
+    for k in nodes:
+        if os.path.normcase(os.path.realpath(k)) == rp:
+            return k
+    return None
+
+
 def _prunable_worktree_paths(nodes: dict[str, DirNode], timeout: float = 5.0) -> list[str]:
     """Collect worktree paths marked prunable from repositories that have `.git/worktrees`."""
     out_paths: list[str] = []
@@ -569,8 +590,10 @@ def _prunable_worktree_paths(nodes: dict[str, DirNode], timeout: float = 5.0) ->
                     wt_path = line[len("worktree "):].strip()
                 elif line.startswith("prunable"):
                     prunable = True
-            if prunable and wt_path and os.path.abspath(wt_path) in nodes:
-                out_paths.append(os.path.abspath(wt_path))
+            if prunable and wt_path:
+                matched = _match_scan_node(wt_path, nodes)
+                if matched is not None and matched not in out_paths:
+                    out_paths.append(matched)
     return out_paths
 
 
