@@ -2898,6 +2898,249 @@ function Invoke-TempClean {
     Write-Output ($lines -join "`n")
 }
 
+# --- v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp) ---
+
+function Get-HygieneSpotify {
+    param([string]$PrefsPath)
+    $sp = [pscustomobject]@{
+        path = $PrefsPath; exists = $false; current = ''; target = '512'; ok = $false; changed = $false
+        backup_path = ''; action = 'none'; note = '2026 Spotify clients may ignore storage.size - treat the change as advisory.'
+    }
+    if ([string]::IsNullOrWhiteSpace($PrefsPath)) { return $sp }
+    if (-not (Test-Path -LiteralPath $PrefsPath -PathType Leaf)) { return $sp }
+    $sp.exists = $true
+    $text = ''
+    try { $text = [System.IO.File]::ReadAllText($PrefsPath) } catch { $text = '' }
+    $m = [regex]::Match($text, '(?m)^\s*storage\.size\s*=\s*(\S*)\s*$')
+    if ($m.Success) { $sp.current = $m.Groups[1].Value }
+    if ($sp.current -eq '512') { $sp.ok = $true; $sp.action = 'none' }
+    else { $sp.action = 'set_storage_size_512' }
+    return $sp
+}
+
+function Set-HygieneSpotifyPrefs {
+    param([string]$PrefsPath)
+    $text = [System.IO.File]::ReadAllText($PrefsPath)
+    $backup = $PrefsPath + '.bak'
+    [System.IO.File]::WriteAllText($backup, $text, $script:Utf8NoBom)
+    $pattern = '(?m)^\s*storage\.size\s*=\s*\S*\s*$'
+    if ([regex]::IsMatch($text, $pattern)) {
+        $newText = [regex]::Replace($text, $pattern, 'storage.size=512')
+    } else {
+        $sep = ''
+        if (($text.Length -gt 0) -and (-not $text.EndsWith("`n"))) { $sep = "`n" }
+        $newText = $text + $sep + "storage.size=512`n"
+    }
+    Write-TextFileAtomic -Path $PrefsPath -Text $newText -Encoding $script:Utf8NoBom
+    return $backup
+}
+
+function Get-HygieneBraveCache {
+    param([string]$BraveUser, [double]$MaxGB, [bool]$Running)
+    $rels = @('Service Worker\CacheStorage', 'Code Cache', 'GPUCache', 'Cache\Cache_Data')
+    $dirs = [System.Collections.Generic.List[object]]::new()
+    $total = [long]0
+    foreach ($rel in $rels) {
+        $full = ''
+        if (-not [string]::IsNullOrWhiteSpace($BraveUser)) { $full = Join-Path $BraveUser $rel }
+        $m = Measure-AgentTree -Path $full
+        $b = [long]$m.bytes
+        $total += $b
+        $dirs.Add([pscustomobject]@{ name = $rel; path = $full; exists = [bool]$m.exists; bytes = $b; files = [int]$m.files })
+    }
+    $limitBytes = [double]$MaxGB * 1GB
+    $warn = $false
+    if (($total -gt 0) -and ([double]$total -gt $limitBytes)) { $warn = $true }
+    $guidance = ''
+    if ($warn -and $Running) { $guidance = 'Brave is running: quit Brave yourself (menu > Exit) before clearing cache; win-sweep never kills processes.' }
+    elseif ($warn) { $guidance = 'Brave is not running: clear cache in Brave Settings > Privacy > Clear browsing data (Cached images and files) or remove only the listed cache folders.' }
+    $alert = ''
+    if ($warn) { $alert = 'SIZE_LIMIT' }
+    return [pscustomobject]@{
+        path = $BraveUser; exists = [bool]($total -gt 0); total_bytes = $total
+        total_gb = [math]::Round(([double]$total / 1GB), 4); limit_gb = [double]$MaxGB
+        warn = $warn; running = [bool]$Running; dirs = $dirs.ToArray()
+        untouched = @('Login Data', 'Cookies', 'Bookmarks', 'Extensions', 'Local State')
+        guidance = $guidance; alert = $alert
+    }
+}
+
+function Get-HygieneVSTemp {
+    param([string]$TempRootPath, [double]$LimitGiB)
+    $folders = [System.Collections.Generic.List[object]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($TempRootPath) -and (Test-Path -LiteralPath $TempRootPath -PathType Container)) {
+        $topDirs = @()
+        try { $topDirs = @(([System.IO.DirectoryInfo]::new($TempRootPath)).GetDirectories()) } catch { $topDirs = @() }
+        foreach ($d in $topDirs) {
+            if (Test-IsReparse -Entry $d) { continue }
+            $isVs = $false
+            if ($d.Name.ToLowerInvariant() -eq 'vs') { $isVs = $true }
+            else {
+                $setup = Join-Path $d.FullName 'setup.exe'
+                if ([System.IO.File]::Exists($setup)) {
+                    $fi = [System.IO.FileInfo]::new($setup)
+                    if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { $isVs = $true }
+                }
+            }
+            if (-not $isVs) { continue }
+            $vm = Measure-AgentTree -Path $d.FullName
+            $folders.Add([pscustomobject]@{ name = $d.Name; path = $d.FullName; bytes = [long]$vm.bytes; files = [int]$vm.files })
+        }
+    }
+    $arr = @($folders.ToArray() | Sort-Object @{ Expression = 'bytes'; Descending = $true }, @{ Expression = 'name'; Ascending = $true })
+    $vsBytes = [long]0
+    foreach ($f in $arr) { $vsBytes += [long]$f.bytes }
+    $warn = $false
+    if (($vsBytes -gt 0) -and ([double]$vsBytes -gt ([double]$LimitGiB * 1GB))) { $warn = $true }
+    $cause = ''
+    $rec = ''
+    if ($warn) {
+        $cause = 'Visual Studio installer (setup.exe / vs_installer) extracts its payload into %TEMP% on each update or repair; interrupted runs leave several extraction folders behind.'
+        $rec = 'Run: powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode TempClean -Apply  (Recycle Bin default), or let the Visual Studio Installer finish and reboot.'
+    }
+    $alert = ''
+    if ($warn) { $alert = 'REPEATED_EXTRACTION' }
+    return [pscustomobject]@{
+        temp_root = $TempRootPath; folder_count = $arr.Count; bytes = $vsBytes
+        gib = [math]::Round(([double]$vsBytes / 1GB), 4); limit_gib = [double]$LimitGiB
+        repeated = [bool]($arr.Count -ge 2); warn = $warn; alert = $alert
+        folders = $arr; cause = $cause; recommendation = $rec
+    }
+}
+
+function Get-HygieneScheduledTaskScript {
+    # Text only. win-sweep never registers this task - the owner pastes the schtasks line.
+    $lines = @(
+        '# win-sweep v0.4 opt-in scheduled task script - NOT registered automatically.',
+        '# Review it, then register it yourself with the schtasks line below (never by win-sweep):',
+        '#   schtasks /Create /TN "WinSweep-Hygiene" /SC WEEKLY /D SUN /ST 12:00 /TR "wscript.exe //B //NoLogo \"<repo>\scripts\hidden-run.vbs\" TempClean -Apply -Quiet" /F',
+        '# Remove with: schtasks /Delete /TN "WinSweep-Hygiene" /F',
+        '$ErrorActionPreference = "Continue"',
+        '$exe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"',
+        '$here = Split-Path -Parent $MyInvocation.MyCommand.Path',
+        '$script = Join-Path $here "win-sweep.ps1"',
+        '& $exe -NoProfile -ExecutionPolicy Bypass -File $script -Mode TempClean -Apply -Quiet',
+        '$code = $LASTEXITCODE',
+        '& $exe -NoProfile -ExecutionPolicy Bypass -File $script -Mode Hygiene -Quiet',
+        'if ($LASTEXITCODE -ne 0 -and $code -eq 0) { $code = $LASTEXITCODE }',
+        'exit $code'
+    )
+    return ($lines -join "`n")
+}
+
+function Invoke-Hygiene {
+    # WH11: keep ErrorActionPreference Continue here and catch per section.
+    $ErrorActionPreference = 'Continue'
+    $isDry = $true
+    if ($Apply -and (-not $WhatIfPreference)) { $isDry = $false }
+    $prefs = $SpotifyPrefsPath
+    if ([string]::IsNullOrWhiteSpace($prefs)) {
+        $appdata = $env:APPDATA
+        if (-not [string]::IsNullOrWhiteSpace($appdata)) { $prefs = Join-Path $appdata 'Spotify\prefs' }
+    }
+    $spFull = $prefs
+    if (-not [string]::IsNullOrWhiteSpace($prefs)) { try { $spFull = [System.IO.Path]::GetFullPath($prefs) } catch { $spFull = $prefs } }
+    $spotify = Get-HygieneSpotify -PrefsPath $spFull
+    $braveUser = $BraveUserData
+    if ([string]::IsNullOrWhiteSpace($braveUser)) {
+        $local = $env:LOCALAPPDATA
+        if (-not [string]::IsNullOrWhiteSpace($local)) { $braveUser = Join-Path $local 'BraveSoftware\Brave-Browser\User Data\Default' }
+    }
+    $braveRunning = $false
+    try {
+        $bp = @(Get-Process -Name 'brave' -ErrorAction SilentlyContinue)
+        if ($bp.Count -gt 0) { $braveRunning = $true }
+    } catch { $braveRunning = $false }
+    $brave = Get-HygieneBraveCache -BraveUser $braveUser -MaxGB ([double]$BraveMaxGB) -Running $braveRunning
+    $troot = $TempRoot
+    if ([string]::IsNullOrWhiteSpace($troot)) { $troot = $env:TEMP }
+    $vs = Get-HygieneVSTemp -TempRootPath $troot -LimitGiB ([double]$VSHygieneGiB)
+    $sched = ''
+    if ($EmitScheduledTaskScript) { $sched = Get-HygieneScheduledTaskScript }
+    $errs = [System.Collections.Generic.List[string]]::new()
+    $applied = $false
+    if (-not $isDry) {
+        $applied = $true
+        if ($spotify.exists -and (-not $spotify.ok)) {
+            try {
+                $bak = Set-HygieneSpotifyPrefs -PrefsPath ([string]$spotify.path)
+                $spotify.backup_path = $bak
+                $spotify.changed = $true
+                $spotify.current = '512'
+                $spotify.ok = $true
+                $spotify.action = 'applied'
+                Write-AuditEntry -Action 'hygiene' -Path ([string]$spotify.path) -Category 'spotify_prefs' -Bytes ([long]0) -Status 'applied' -Reason 'storage.size=512 (bak created)'
+            } catch {
+                $spotify.action = 'error'
+                $errs.Add('spotify prefs: ' + $_.Exception.Message)
+                Write-AuditEntry -Action 'hygiene' -Path ([string]$spotify.path) -Category 'spotify_prefs' -Bytes ([long]0) -Status 'failed' -Reason $_.Exception.Message
+            }
+        }
+    } else {
+        Write-AuditEntry -Action 'hygiene' -Path ([string]$spotify.path) -Category 'spotify_prefs' -Bytes ([long]0) -Status 'planned' -Reason ([string]$spotify.action)
+    }
+    $noteTxt = 'DRY-RUN - pass -Apply to set Spotify storage.size=512 after a .bak backup. Brave and VS Temp stay report-only.'
+    if ($applied) { $noteTxt = 'APPLIED - Spotify prefs updated after .bak backup (Brave and VS Temp stay report-only).' }
+    $result = [pscustomobject]@{
+        mode = 'Hygiene'; scanned_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        dry_run = [bool]$isDry; applied = [bool]$applied; read_only = $true
+        spotify = $spotify; brave = $brave; vs_temp = $vs
+        scheduled_task_script = $sched; errors = $errs.ToArray(); note = $noteTxt
+    }
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 8); return }
+    $label = 'DRY-RUN'
+    if ($applied) { $label = 'APPLY' }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add(('=== win-sweep Hygiene ({0}) ===' -f $label))
+    if ($spotify.exists) {
+        $state = 'CURRENT ' + [string]$spotify.current + ' -> target 512'
+        if ($spotify.current -eq '') { $state = 'CURRENT (missing) -> target 512' }
+        if ($spotify.ok) { $state = 'OK (512)' }
+        $lines.Add(('Spotify prefs: {0} · {1} · action {2}' -f [string]$spotify.path, $state, [string]$spotify.action))
+        if ($spotify.changed) { $lines.Add('  backup: ' + [string]$spotify.backup_path) }
+        $lines.Add('  note: ' + [string]$spotify.note)
+    } else {
+        $spPathTxt = '-'
+        if (-not [string]::IsNullOrEmpty([string]$spotify.path)) { $spPathTxt = [string]$spotify.path }
+        $lines.Add(('Spotify prefs: not found ({0}) - nothing to check' -f $spPathTxt))
+    }
+    $b = $brave
+    if ($b.exists) {
+        $st = 'OK'
+        if ($b.warn) { $st = 'SIZE_LIMIT WARNING' }
+        $runTxt = 'no'
+        if ($b.running) { $runTxt = 'yes' }
+        $lines.Add(('Brave Cache: {0:0.000} GB / {1:g} GB limit [{2}] · running Brave: {3}' -f [double]$b.total_gb, [double]$b.limit_gb, $st, $runTxt))
+        foreach ($d in @($b.dirs)) {
+            $suffix = ''
+            if (-not $d.exists) { $suffix = ' (absent)' }
+            $lines.Add(('  - {0}: {1} · files {2}{3}' -f [string]$d.name, (Format-ByteSize ([long]$d.bytes)), [int]$d.files, $suffix))
+        }
+        if (-not [string]::IsNullOrEmpty([string]$b.guidance)) { $lines.Add('  guidance: ' + [string]$b.guidance) }
+        $lines.Add('  untouched: ' + (@($b.untouched) -join ', '))
+    } else {
+        $bpTxt = '-'
+        if (-not [string]::IsNullOrEmpty([string]$b.path)) { $bpTxt = [string]$b.path }
+        $lines.Add(('Brave Cache: not found ({0})' -f $bpTxt))
+    }
+    $v = $vs
+    $vst = 'OK'
+    if ($v.warn) { $vst = 'REPEATED_EXTRACTION SIZE_LIMIT WARNING' }
+    $lines.Add(('VS Temp: {0} installer folders · {1:0.000} GiB / {2:g} GiB threshold [{3}]' -f [int]$v.folder_count, [double]$v.gib, [double]$v.limit_gib, $vst))
+    if ($v.warn) {
+        $lines.Add('  cause: ' + [string]$v.cause)
+        $lines.Add('  recommendation: ' + [string]$v.recommendation)
+    }
+    $lines.Add('Scheduled task script: NOT registered - pass -EmitScheduledTaskScript to print the opt-in script (registration is always manual).')
+    if (-not [string]::IsNullOrEmpty($sched)) {
+        $lines.Add('--- opt-in scheduled task script (review, then register yourself) ---')
+        $lines.Add($sched)
+    }
+    foreach ($e in @($result.errors)) { $lines.Add('  ! ' + [string]$e) }
+    $lines.Add('Audit log: ' + $AuditDir)
+    Write-Output ($lines -join "`n")
+}
+
 # --- MemoryMonitor v1.2: MemoryTrend + Orphans -----------------------------
 
 function Get-MemoryDetailSample {
@@ -3694,6 +3937,7 @@ switch ($Mode) {
     'ArchiveVerify'  { Invoke-ArchiveVerifyMode }
     'TempDryRun'     { Invoke-TempDryRun }
     'TempClean'      { Invoke-TempClean }
+    'Hygiene'        { Invoke-Hygiene }
     'AgentSessions'  { Invoke-AgentSessionsMode }
     'ClaudeProjects' { $Providers = @('claude'); Invoke-AgentSessionsMode }
 }
