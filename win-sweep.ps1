@@ -3141,6 +3141,126 @@ function Invoke-Hygiene {
     Write-Output ($lines -join "`n")
 }
 
+# --- v0.4 RepoAudit (Documents duplicate candidates / protected repos - REPORT ONLY) ---
+
+function Get-RepoBaseName {
+    param([string]$Name)
+    $n = ([string]$Name).Trim().ToLowerInvariant()
+    $suffix = '^[-_ ](main|master|lab|dev|backup|copy|old|new|work|test|beta|alpha|v[0-9]+)$'
+    while ($true) {
+        $m = [regex]::Match($n, $suffix)
+        if ((-not $m.Success) -or ($m.Index -eq 0)) { break }
+        $n = $n.Substring(0, $m.Index)
+    }
+    return $n
+}
+
+function Get-NormalizedRemote {
+    param([string]$Url)
+    $u = ([string]$Url).Trim().ToLowerInvariant().TrimEnd('/')
+    if ($u.EndsWith('.git')) { $u = $u.Substring(0, $u.Length - 4) }
+    return $u
+}
+
+function Invoke-RepoAudit {
+    # REPORT-ONLY: never deletes, moves or modifies anything. WH11: Continue + per-call capture.
+    $ErrorActionPreference = 'Continue'
+    $docs = $DocumentsRoot
+    if ([string]::IsNullOrWhiteSpace($docs)) { $docs = [Environment]::GetFolderPath('MyDocuments') }
+    $docsFull = $docs
+    try { $docsFull = [System.IO.Path]::GetFullPath($docs).TrimEnd('\') } catch { }
+    $protList = @()
+    foreach ($p in @($ProtectedRepo)) { if (-not [string]::IsNullOrWhiteSpace($p)) { $protList += $p.Trim() } }
+    $entries = [System.Collections.Generic.List[object]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($docsFull) -and (Test-Path -LiteralPath $docsFull -PathType Container)) {
+        $dirs = @()
+        try { $dirs = @(([System.IO.DirectoryInfo]::new($docsFull)).GetDirectories() | Sort-Object -Property Name) } catch { $dirs = @() }
+        foreach ($d in $dirs) {
+            if (Test-IsReparse -Entry $d) { continue }
+            $isGit = $false
+            $origin = ''
+            if (Test-Path -LiteralPath (Join-Path $d.FullName '.git')) {
+                $isGit = $true
+                $r = Invoke-Git -Repo $d.FullName -Arguments @('remote', 'get-url', 'origin')
+                if ($r.Ok) { $origin = $r.Out.Trim() }
+            }
+            $prot = $false
+            foreach ($p in $protList) { if ($d.Name.Trim().ToLowerInvariant() -eq $p.ToLowerInvariant()) { $prot = $true } }
+            $entries.Add([pscustomobject]@{ name = $d.Name; path = $d.FullName; is_git = $isGit; origin = $origin; protected = $prot })
+        }
+    }
+    $nameGroups = @{}
+    $remoteGroups = @{}
+    foreach ($en in $entries) {
+        $bn = Get-RepoBaseName -Name ([string]$en.name)
+        if (-not $nameGroups.ContainsKey($bn)) { $nameGroups[$bn] = [System.Collections.Generic.List[object]]::new() }
+        $nameGroups[$bn].Add($en)
+        $nr = Get-NormalizedRemote -Url ([string]$en.origin)
+        if (-not [string]::IsNullOrEmpty($nr)) {
+            if (-not $remoteGroups.ContainsKey($nr)) { $remoteGroups[$nr] = [System.Collections.Generic.List[object]]::new() }
+            $remoteGroups[$nr].Add($en)
+        }
+    }
+    $groups = [System.Collections.Generic.List[object]]::new()
+    $dupNames = @{}
+    foreach ($key in @($nameGroups.Keys | Sort-Object)) {
+        $mem = $nameGroups[$key]
+        if ($mem.Count -ge 2) {
+            $members = @()
+            $protMembers = @()
+            foreach ($m in $mem) {
+                $members += [string]$m.name
+                if ($m.protected) { $protMembers += [string]$m.name }
+                $dupNames[[string]$m.name] = $true
+            }
+            $groups.Add([pscustomobject]@{ kind = 'SIMILAR_NAME'; key = [string]$key; members = $members; protected_members = $protMembers; recommendation = 'REPORT-ONLY: review manually; protected main projects are never touched.' })
+        }
+    }
+    foreach ($key in @($remoteGroups.Keys | Sort-Object)) {
+        $mem = $remoteGroups[$key]
+        if ($mem.Count -ge 2) {
+            $members = @()
+            $protMembers = @()
+            foreach ($m in $mem) {
+                $members += [string]$m.name
+                if ($m.protected) { $protMembers += [string]$m.name }
+                $dupNames[[string]$m.name] = $true
+            }
+            $groups.Add([pscustomobject]@{ kind = 'SAME_REMOTE'; key = [string]$key; members = $members; protected_members = $protMembers; recommendation = 'REPORT-ONLY: same git origin; keep one working copy and archive the other yourself.' })
+        }
+    }
+    $result = [pscustomobject]@{
+        mode = 'RepoAudit'; read_only = $true; documents_root = $docsFull
+        scanned_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        protected_repos = $protList; entries = $entries.ToArray(); groups = $groups.ToArray()
+        group_count = $groups.Count; duplicate_candidate_count = $dupNames.Count
+        note = 'REPORT-ONLY - RepoAudit never deletes, moves or modifies anything.'
+    }
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 8); return }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $protTxt = '-'
+    if ($protList.Count -gt 0) { $protTxt = ($protList -join ', ') }
+    $lines.Add(('=== win-sweep RepoAudit === root {0} · folders {1} · duplicate groups {2} · protected {3}' -f $docsFull, @($result.entries).Count, $result.group_count, $protTxt))
+    foreach ($en in @($result.entries)) {
+        $flags = @()
+        if ($en.is_git) { $flags += 'git' }
+        if ($en.protected) { $flags += 'PROTECTED' }
+        if ($en.origin) { $flags += ('origin ' + [string]$en.origin) }
+        $extra = ''
+        if ($flags.Count -gt 0) { $extra = ' (' + ($flags -join ' · ') + ')' }
+        $lines.Add(('  - {0}{1}' -f [string]$en.name, $extra))
+    }
+    $lines.Add('Duplicate candidates (report only):')
+    if ($groups.Count -eq 0) { $lines.Add('  (none)') }
+    foreach ($g in @($result.groups)) {
+        $prot = ''
+        if (@($g.protected_members).Count -gt 0) { $prot = ' · protected: ' + (@($g.protected_members) -join ', ') }
+        $lines.Add(('  [{0}] {1} → {2}{3}' -f [string]$g.kind, [string]$g.key, (@($g.members) -join ', '), $prot))
+    }
+    $lines.Add('REPORT-ONLY - nothing was deleted or moved.')
+    Write-Output ($lines -join "`n")
+}
+
 # --- MemoryMonitor v1.2: MemoryTrend + Orphans -----------------------------
 
 function Get-MemoryDetailSample {
@@ -3938,6 +4058,7 @@ switch ($Mode) {
     'TempDryRun'     { Invoke-TempDryRun }
     'TempClean'      { Invoke-TempClean }
     'Hygiene'        { Invoke-Hygiene }
+    'RepoAudit'      { Invoke-RepoAudit }
     'AgentSessions'  { Invoke-AgentSessionsMode }
     'ClaudeProjects' { $Providers = @('claude'); Invoke-AgentSessionsMode }
 }
