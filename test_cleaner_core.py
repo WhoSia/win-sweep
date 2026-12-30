@@ -2072,5 +2072,168 @@ class StorageHighlightsTests(TempCase):
         self.assertIn("brave_sw_cache", data)
 
 
+class TempCleanTests(TempCase):
+    """v0.4 -Mode TempClean: target classes, extra Temp guards, skip-on-lock apply."""
+
+    def _build(self) -> str:
+        troot = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(troot, "vs_extract_1", "setup.exe"), b"x" * 100)
+        write_bytes(os.path.join(troot, "vs_extract_1", "payload.msi"), b"p" * 200)
+        write_bytes(os.path.join(troot, "pytest-of-runner", "pytest-0", "test.bin"), b"t" * 50)
+        write_bytes(os.path.join(troot, "vscode-stable-user-x64", "data.bin"), b"v" * 60)
+        write_bytes(os.path.join(troot, "pip-build-abc", "wheel.whl"), b"w" * 70)
+        write_bytes(os.path.join(troot, "npm-cache-xyz", "pkg.tgz"), b"n" * 80)
+        write_bytes(os.path.join(troot, "leftover.tmp"), b"a" * 10)
+        write_bytes(os.path.join(troot, "addon.node"), b"b" * 20)
+        write_bytes(os.path.join(troot, "old_misc", "x.bin"), b"m" * 30)
+        write_bytes(os.path.join(troot, "claude-temp-dir", "x.bin"), b"c" * 10)
+        write_bytes(os.path.join(troot, "pickle-cache", "x.bin"), b"k" * 10)
+        write_bytes(os.path.join(troot, "ssh-abc123", "agent.sock"), b"s" * 5)
+        write_bytes(os.path.join(troot, "active.sock"), b"o" * 5)
+        write_bytes(os.path.join(troot, "auth-token.tmp"), b"q" * 5)
+        write_bytes(os.path.join(troot, "DiagOutputDir", "RdClientAutoTrace"), b"")
+        write_bytes(os.path.join(troot, "hold_dir", ".win_sweep_hold"), b"")
+        write_bytes(os.path.join(troot, "secret_dir", ".env"), b"SECRET=1")
+        write_bytes(os.path.join(troot, "fresh.tmp"), b"f" * 5)
+        age_tree(troot, 72)
+        _set_mtime(os.path.join(troot, "fresh.tmp"), time.time())
+        return troot
+
+    def test_target_classes_and_priority(self):
+        troot = self._build()
+        plan = cc.plan_temp_clean(troot)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["vs_extract_1"]["target"], "VS_INSTALLER")
+        self.assertEqual(by["pytest-of-runner"]["target"], "PYTEST_OF")
+        self.assertEqual(by["vscode-stable-user-x64"]["target"], "VSCODE_STABLE_USER")
+        self.assertEqual(by["pip-build-abc"]["target"], "PIP_NPM")
+        self.assertEqual(by["npm-cache-xyz"]["target"], "PIP_NPM")
+        self.assertEqual(by["leftover.tmp"]["target"], "TMP_NODE")
+        self.assertEqual(by["addon.node"]["target"], "TMP_NODE")
+        self.assertEqual(by["old_misc"]["target"], "OTHER")
+        self.assertEqual(plan["candidate_count"], 8)
+        targets = [c["target"] for c in plan["candidates"]]
+        self.assertEqual(targets[0], "VS_INSTALLER")
+        self.assertEqual(targets[1], "PYTEST_OF")
+        self.assertEqual(targets[2], "VSCODE_STABLE_USER")
+        self.assertEqual(targets[3:5], ["PIP_NPM", "PIP_NPM"])
+        self.assertEqual(targets[5:7], ["TMP_NODE", "TMP_NODE"])
+        self.assertEqual(targets[7], "OTHER")
+        self.assertEqual([t["target"] for t in plan["targets"]],
+                         ["VS_INSTALLER", "PYTEST_OF", "VSCODE_STABLE_USER", "PIP_NPM", "TMP_NODE", "OTHER"])
+
+    def test_extra_protections_block_candidates(self):
+        troot = self._build()
+        plan = cc.plan_temp_clean(troot)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["claude-temp-dir"]["class"], "PROTECTED_AGENT")
+        self.assertEqual(by["pickle-cache"]["class"], "PROTECTED_AGENT")
+        self.assertEqual(by["ssh-abc123"]["class"], "PROTECTED_SSH")
+        self.assertEqual(by["active.sock"]["class"], "PROTECTED_SOCKET")
+        self.assertEqual(by["auth-token.tmp"]["class"], "PROTECTED_AUTH")
+        self.assertEqual(by["DiagOutputDir"]["class"], "PROTECTED_DIAG_BYPASS")
+        self.assertEqual(by["hold_dir"]["class"], "PROTECTED_HOLD")
+        self.assertEqual(by["secret_dir"]["class"], "PROTECTED_SENSITIVE")
+        self.assertEqual(by["fresh.tmp"]["class"], "RECENT")
+        names = [c["name"] for c in plan["candidates"]]
+        for blocked in ("claude-temp-dir", "pickle-cache", "ssh-abc123", "active.sock",
+                        "auth-token.tmp", "DiagOutputDir", "hold_dir", "secret_dir", "fresh.tmp"):
+            self.assertNotIn(blocked, names)
+
+    def test_active_process_marks_candidate(self):
+        troot = self._build()
+        busy = os.path.join(troot, "old_misc")
+        plan = cc.plan_temp_clean(troot, active_paths=[busy])
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["old_misc"]["class"], "ACTIVE_PROCESS")
+        self.assertEqual(plan["active_count"], 1)
+        self.assertEqual(plan["candidate_count"], 7)
+
+    def test_min_age_floor_is_one_hour(self):
+        troot = self._build()
+        plan = cc.plan_temp_clean(troot, min_age_hours=0.1)
+        self.assertEqual(plan["min_age_hours"], 1.0)
+        self.assertTrue(plan["min_age_clamped"])
+        self.assertEqual(plan["min_age_requested"], 0.1)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["fresh.tmp"]["class"], "RECENT")
+        normal = cc.plan_temp_clean(troot, min_age_hours=24)
+        self.assertFalse(normal["min_age_clamped"])
+        self.assertEqual(normal["min_age_hours"], 24.0)
+
+    def test_dry_run_deletes_nothing(self):
+        troot = self._build()
+        plan = cc.plan_temp_clean(troot)
+        res = cc.execute_temp_clean(plan)
+        self.assertFalse(res["applied"])
+        self.assertEqual(res["deleted_count"], 0)
+        self.assertTrue(os.path.isdir(os.path.join(troot, "vs_extract_1")))
+        text = cc.render_temp_clean_report(res)
+        self.assertIn("win-sweep TempClean (DRY-RUN)", text)
+        self.assertIn("VS_INSTALLER", text)
+        self.assertIn("PROTECTED_AGENT", text)
+
+    def test_apply_recycles_only_candidates(self):
+        troot = self._build()
+        plan = cc.plan_temp_clean(troot)
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir)
+
+        def fake_recycle(path: str) -> None:
+            shutil.move(path, os.path.join(bin_dir, os.path.basename(path) + "_" + str(len(os.listdir(bin_dir)))))
+
+        res = cc.execute_temp_clean(plan, apply=True, recycle_fn=fake_recycle)
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["deleted_count"], 8)
+        self.assertEqual(res["locked_count"], 0)
+        for name in ("vs_extract_1", "pytest-of-runner", "vscode-stable-user-x64", "pip-build-abc",
+                     "npm-cache-xyz", "leftover.tmp", "addon.node", "old_misc"):
+            self.assertFalse(os.path.exists(os.path.join(troot, name)), name)
+        for keep in ("claude-temp-dir", "pickle-cache", "ssh-abc123", "active.sock", "auth-token.tmp",
+                     "DiagOutputDir", "hold_dir", "secret_dir", "fresh.tmp"):
+            self.assertTrue(os.path.exists(os.path.join(troot, keep)), keep)
+        self.assertIn("TempClean (APPLY)", cc.render_temp_clean_report(res))
+
+    def test_locked_item_is_skipped_and_sweep_continues(self):
+        troot = self._build()
+        plan = cc.plan_temp_clean(troot)
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir)
+
+        def flaky_recycle(path: str) -> None:
+            if os.path.basename(path) == "vs_extract_1":
+                raise PermissionError("file is in use")
+            shutil.move(path, os.path.join(bin_dir, os.path.basename(path)))
+
+        res = cc.execute_temp_clean(plan, apply=True, recycle_fn=flaky_recycle)
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["locked_count"], 1)
+        self.assertEqual(res["failed_count"], 0)
+        self.assertEqual(res["deleted_count"], 7)
+        self.assertTrue(os.path.isdir(os.path.join(troot, "vs_extract_1")))
+        self.assertTrue(any(e.startswith("LOCKED:") for e in res["errors"]))
+
+    def test_protected_path_refused_on_apply(self):
+        docs = os.path.join(self.tmp, "Documents", "troot")
+        write_bytes(os.path.join(docs, "old_dir", "x.bin"), b"x" * 10)
+        age_tree(docs, 72)
+        plan = cc.plan_temp_clean(docs)
+        self.assertEqual(plan["candidate_count"], 1)
+        res = cc.execute_temp_clean(plan, apply=True, recycle_fn=lambda p: None)
+        self.assertEqual(res["deleted_count"], 0)
+        self.assertEqual(res["candidates"][0]["status"], "refused")
+        self.assertTrue(os.path.isdir(os.path.join(docs, "old_dir")))
+
+    def test_cli_temp_clean_json(self):
+        troot = self._build()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["temp-clean", "--temp-root", troot, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["candidate_count"], 8)
+        self.assertEqual(data["mode"], "TempClean")
+
+
 if __name__ == "__main__":
     unittest.main()
