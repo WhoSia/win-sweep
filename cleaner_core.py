@@ -27,6 +27,8 @@ CLI examples
   python3 cleaner_core.py orphans --file processes.json                        # v0.2 report only
   python3 cleaner_core.py archive-verify --bundle <dir> [--drive <dir>]        # v0.2 ZIP/SHA-256 round-trip
   python3 cleaner_core.py temp-dryrun --temp-root <dir>                        # v0.2 dry-run only
+  python3 cleaner_core.py agent-sessions [--apply --archive-to clean.zip]      # v0.3 dry-run default
+  python3 cleaner_core.py highlights --temp-root <dir> --json                  # v0.3 Brave SW + VS Temp
 """
 from __future__ import annotations
 
@@ -1246,6 +1248,24 @@ DEFAULT_HIGH_MEMORY_PERCENT = 80.0
 DEFAULT_HANDLE_GROWTH_PER_HOUR = 1000.0
 DEFAULT_THREAD_GROWTH_PER_HOUR = 100.0
 
+# v0.3 AgentSessions (.claude / .codex) + harvested telemetry thresholds
+DEFAULT_AGENT_KEEP_DAYS = 7
+DEFAULT_BRAVE_SW_CACHE_WARN_GIB = 5.0
+DEFAULT_VS_TEMP_WARN_GIB = 0.5
+
+CLAUDE_CACHE_DIR_NAMES = {"cache", ".cache", "caches", "__pycache__", ".tmp", "tmp"}
+CLAUDE_MEMORY_DIR_NAMES = {"memory", "memories"}
+
+CODEX_SAFE_TARGETS = (".tmp", "archived_sessions", "cache", "sessions", "log", "tmp")
+CODEX_REPORT_ONLY = ".chatgpt-projects"
+CODEX_HARD_PROTECTED = (
+    "packages", "plugins", ".sandbox-bin", ".sandbox", ".sandbox-secrets",
+    "sqlite", "skills", "memories", "memories_v2", "attachments",
+    "dictation-history", "auth.json", "config.toml", "AGENTS.md",
+    "instructions.md", "rules",
+)
+_CODEX_HARD_LOWER = {n.lower() for n in CODEX_HARD_PROTECTED}
+
 # StorageMonitor v2.1 targets (StorageMonitor v2.0/v2.1 policy + 노트북 클리너.md categories).
 # `template` placeholders: {local}=LOCALAPPDATA, {user}=USERPROFILE, {win}=SystemRoot,
 # {pf86}=ProgramFiles(x86), {programdata}=ProgramData.
@@ -1284,6 +1304,9 @@ STORAGE_TARGET_SPECS: tuple[dict, ...] = (
      "note": "chess GUI (book db + engines)"},
     {"key": "brave_cache", "name": "Brave Cache", "template": "{local}\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Cache", "limit_gib": 5.0,
      "note": "Brave HTTP cache"},
+    {"key": "brave_sw_cache", "name": "Brave Service Worker Cache",
+     "template": "{local}\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Service Worker\\CacheStorage", "limit_gib": 5.0,
+     "note": "Brave service worker CacheStorage (>5 GiB warning)"},
     {"key": "codex_runtimes", "name": "Codex Runtimes", "template": "{user}\\.cache\\codex-runtimes", "limit_gib": 3.0,
      "note": "Codex runtime cache"},
     {"key": "puccinialin", "name": "puccinialin", "template": "{local}\\puccinialin", "limit_gib": 2.0,
@@ -1463,6 +1486,89 @@ def analyze_storage_monitor(
         "status": "WARN" if alerts else "OK",
         "read_only": True,
     }
+
+
+def analyze_storage_highlights(*, temp_root: Optional[str] = None,
+                               local_root: Optional[str] = None,
+                               brave_user_data: Optional[str] = None,
+                               brave_warn_gib: float = DEFAULT_BRAVE_SW_CACHE_WARN_GIB,
+                               vs_temp_warn_gib: float = DEFAULT_VS_TEMP_WARN_GIB) -> dict:
+    """v0.3 harvested monitors: Brave Service Worker Cache (>5 GiB warn) and
+    VS Temp repeated installer folders (REPEATED_EXTRACTION). Stat/name only; no file contents."""
+    if local_root is None:
+        local_root = os.environ.get("LOCALAPPDATA", "")
+    if brave_user_data is None:
+        brave_user_data = (os.path.join(local_root, "BraveSoftware", "Brave-Browser", "User Data", "Default")
+                           if local_root else "")
+    brave_dir = os.path.join(brave_user_data, "Service Worker", "CacheStorage") if brave_user_data else ""
+    if brave_dir:
+        bm = _measure_agent_tree(brave_dir)
+    else:
+        bm = {"exists": False, "bytes": 0, "files": 0, "state": "ABSENT", "newest_mtime": 0.0}
+    b_bytes = int(bm["bytes"])
+    b_gib = round(b_bytes / GIB, 4)
+    b_warn = bool(bm["exists"] and b_bytes > float(brave_warn_gib) * GIB)
+    brave = {
+        "key": "brave_sw_cache", "name": "Brave Service Worker Cache", "path": brave_dir,
+        "exists": bool(bm["exists"]), "bytes": b_bytes, "gib": b_gib,
+        "files": int(bm.get("files", 0)), "limit_gib": float(brave_warn_gib),
+        "state": bm["state"], "warn": b_warn, "alert": "SIZE_LIMIT" if b_warn else "",
+    }
+    if temp_root is None:
+        temp_root = os.environ.get("TEMP") or tempfile.gettempdir()
+    vs_folders: list[dict] = []
+    if temp_root and os.path.isdir(temp_root):
+        try:
+            with os.scandir(temp_root) as it:
+                entries = sorted(list(it), key=lambda x: x.name.lower())
+        except OSError:
+            entries = []
+        for e in entries:
+            try:
+                if _is_reparse_or_link(e) or not e.is_dir(follow_symlinks=False):
+                    continue
+                setup = os.path.join(e.path, "setup.exe")
+                is_vs = e.name.lower() == "vs" or (os.path.isfile(setup) and not os.path.islink(setup))
+                if not is_vs:
+                    continue
+                vm = _measure_agent_tree(e.path)
+                vs_folders.append({"name": e.name, "path": e.path, "bytes": int(vm["bytes"]),
+                                   "files": int(vm["files"]),
+                                   "newest_mtime": _iso_from_ts(vm["newest_mtime"])})
+            except OSError:
+                continue
+    vs_folders.sort(key=lambda v: (-v["bytes"], v["name"].lower()))
+    vs_bytes = sum(v["bytes"] for v in vs_folders)
+    vs_gib = round(vs_bytes / GIB, 4)
+    vs_repeated = len(vs_folders) >= 2
+    vs_warn = bool(vs_repeated or vs_bytes >= float(vs_temp_warn_gib) * GIB)
+    vs_temp = {
+        "temp_root": temp_root, "exists": bool(temp_root and os.path.isdir(temp_root)),
+        "folder_count": len(vs_folders), "bytes": vs_bytes, "gib": vs_gib,
+        "repeated": vs_repeated, "warn": vs_warn,
+        "alert": "REPEATED_EXTRACTION" if vs_warn else "", "folders": vs_folders,
+    }
+    return {"brave_sw_cache": brave, "vs_temp": vs_temp}
+
+
+def render_storage_highlights(h: dict) -> list[str]:
+    """Text lines shared by Status/Scan output."""
+    b = h["brave_sw_cache"]
+    if b["exists"]:
+        btxt = f"Brave Service Worker Cache: {b['gib']:.3f} GiB / {b['limit_gib']:g} GiB limit"
+        if b["warn"]:
+            btxt += " [SIZE_LIMIT WARNING: > limit]"
+        else:
+            btxt += " [OK]"
+    else:
+        btxt = "Brave Service Worker Cache: not found (0 B)"
+    v = h["vs_temp"]
+    if v["folder_count"] > 0:
+        vtxt = (f"VS Temp: {v['folder_count']} installer folders, {v['gib']:.3f} GiB"
+                + (" [REPEATED_EXTRACTION WARNING]" if v["warn"] else " [OK]"))
+    else:
+        vtxt = "VS Temp: no repeated installer folders (0 folders)"
+    return [btxt, vtxt]
 
 
 def render_storage_monitor_report(result: dict) -> str:
@@ -2140,6 +2246,570 @@ def render_temp_dryrun_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 8b. AgentSessions v0.3 (.claude / .codex session cleanup; dry-run default)
+# ---------------------------------------------------------------------------
+
+def _iso_from_ts(ts: float) -> str:
+    if not ts or ts <= 0:
+        return ""
+    return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_claude_protected_name(name: str, parent_name: str = "") -> bool:
+    """Claude files AgentSessions never targets: CLAUDE.md, settings*.json, memory files."""
+    nl = (name or "").lower()
+    pl = (parent_name or "").lower()
+    if not nl:
+        return False
+    if nl in ("claude.md", "memory.md"):
+        return True
+    if nl.startswith("settings") and nl.endswith(".json"):
+        return True
+    if "memory" in nl and (nl.endswith(".md") or nl.endswith(".json") or nl.endswith(".txt")):
+        return True
+    if pl in CLAUDE_MEMORY_DIR_NAMES or nl in CLAUDE_MEMORY_DIR_NAMES:
+        return True
+    return False
+
+
+def is_codex_hard_protected_name(name: str) -> bool:
+    return (name or "").lower() in _CODEX_HARD_LOWER
+
+
+def _measure_agent_tree(path: str) -> dict:
+    """Reparse-safe stat-only measurement: bytes, files, newest mtime. Never opens file contents."""
+    out = {"path": path, "exists": False, "bytes": 0, "files": 0, "dirs": 0,
+           "newest_mtime": 0.0, "state": "OK", "skipped_links": 0}
+    if not path:
+        out["state"] = "ABSENT"
+        return out
+    try:
+        st = os.lstat(path)
+    except OSError:
+        out["state"] = "ABSENT"
+        return out
+    if os.path.islink(path) or _path_is_reparse(path):
+        out["state"] = "REPARSE_BLOCKED"
+        out["skipped_links"] = 1
+        return out
+    out["exists"] = True
+    if not os.path.isdir(path):
+        out["bytes"] = int(st.st_size)
+        out["files"] = 1
+        out["newest_mtime"] = float(st.st_mtime)
+        return out
+    out["newest_mtime"] = float(st.st_mtime)
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        out["dirs"] += 1
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if _is_reparse_or_link(e):
+                    out["skipped_links"] += 1
+                    continue
+                est = e.stat(follow_symlinks=False)
+                if est.st_mtime > out["newest_mtime"]:
+                    out["newest_mtime"] = float(est.st_mtime)
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+                else:
+                    out["bytes"] += int(est.st_size)
+                    out["files"] += 1
+            except OSError:
+                continue
+    return out
+
+
+def _agent_candidate_id(path: str) -> str:
+    norm = os.path.normcase(os.path.abspath(path)).replace("\\", "/")
+    return "a_" + hashlib.sha1(norm.encode("utf-8")).hexdigest()[:8]
+
+
+def _agent_arcname(provider: str, root: str, path: str) -> str:
+    try:
+        rel = os.path.relpath(path, root) if root else os.path.basename(path)
+    except ValueError:
+        rel = os.path.basename(path)
+    rel = rel.replace("\\", "/")
+    while rel.startswith("../"):
+        rel = rel[3:]
+    return f"{provider}/{rel}"
+
+
+def _agent_candidate(provider: str, root: str, path: str, kind: str, size: int, files: int,
+                     newest: float, now_ts: float, bucket: str, reason: str) -> dict:
+    return {
+        "id": _agent_candidate_id(path), "provider": provider, "bucket": bucket, "path": path,
+        "kind": kind, "bytes": int(size), "files": int(files),
+        "newest_mtime": _iso_from_ts(newest),
+        "age_days": round(max(0.0, (now_ts - newest) / 86400.0), 2) if newest else 0.0,
+        "action": "delete", "status": "planned", "reason": reason,
+        "arcname": _agent_arcname(provider, root, path),
+    }
+
+
+def _claude_tree_has_protected(path: str) -> bool:
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        parent = os.path.basename(cur)
+        for e in entries:
+            try:
+                if _is_reparse_or_link(e):
+                    continue
+                if is_claude_protected_name(e.name, parent):
+                    return True
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+            except OSError:
+                continue
+    return False
+
+
+def _scan_claude_agent(root: str, *, keep_days: int, project_filter: str,
+                       now_ts: float, protected_out: list[dict]) -> dict:
+    import fnmatch
+    cutoff = now_ts - keep_days * 86400.0
+    abs_root = os.path.abspath(root) if root else ""
+    info = {"root": abs_root, "exists": bool(abs_root and os.path.isdir(abs_root)),
+            "project_count": 0, "projects": [], "candidates": [], "protected": []}
+    projects_dir = os.path.join(abs_root, "projects") if abs_root else ""
+    if not projects_dir or not os.path.isdir(projects_dir):
+        return info
+    try:
+        with os.scandir(projects_dir) as it:
+            proj_entries = [e for e in it if e.is_dir(follow_symlinks=False) and not _is_reparse_or_link(e)]
+    except OSError:
+        proj_entries = []
+    pat = (project_filter or "*").lower()
+    matched = [e for e in sorted(proj_entries, key=lambda x: x.name.lower())
+               if fnmatch.fnmatch(e.name.lower(), pat)]
+    info["project_count"] = len(matched)
+    for pd in matched:
+        m = _measure_agent_tree(pd.path)
+        stats = {"name": pd.name, "path": pd.path, "bytes": m["bytes"], "files": m["files"],
+                 "newest_mtime": _iso_from_ts(m["newest_mtime"]), "transcripts": 0, "candidates": 0}
+        bucket = f"claude:{pd.name}"
+        stack = [pd.path]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    entries = sorted(list(it), key=lambda x: x.name.lower())
+            except OSError:
+                continue
+            parent_name = os.path.basename(cur)
+            for e in entries:
+                try:
+                    if _is_reparse_or_link(e):
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name.lower() in CLAUDE_CACHE_DIR_NAMES:
+                            if not _claude_tree_has_protected(e.path):
+                                cm = _measure_agent_tree(e.path)
+                                if cm["exists"] and cm["newest_mtime"] < cutoff:
+                                    cand = _agent_candidate("claude", abs_root, e.path, "dir",
+                                                            cm["bytes"], cm["files"], cm["newest_mtime"],
+                                                            now_ts, bucket, "STALE_CLAUDE_CACHE")
+                                    info["candidates"].append(cand)
+                                    stats["candidates"] += 1
+                                    continue
+                            stack.append(e.path)
+                        else:
+                            stack.append(e.path)
+                    else:
+                        st = e.stat(follow_symlinks=False)
+                        if e.name.lower().endswith(".jsonl"):
+                            stats["transcripts"] += 1
+                        if is_claude_protected_name(e.name, parent_name):
+                            entry = {"provider": "claude", "path": e.path, "name": e.name,
+                                     "reason": "CLAUDE_PROTECTED"}
+                            info["protected"].append(entry)
+                            protected_out.append(entry)
+                            continue
+                        if e.name.lower().endswith(".jsonl") and st.st_mtime < cutoff:
+                            cand = _agent_candidate("claude", abs_root, e.path, "file",
+                                                    st.st_size, 1, st.st_mtime, now_ts,
+                                                    bucket, "STALE_CLAUDE_TRANSCRIPT")
+                            info["candidates"].append(cand)
+                            stats["candidates"] += 1
+                except OSError:
+                    continue
+        info["projects"].append(stats)
+    return info
+
+
+def _scan_codex_agent(root: str, *, keep_days: int, now_ts: float,
+                      protected_out: list[dict]) -> dict:
+    cutoff = now_ts - keep_days * 86400.0
+    abs_root = os.path.abspath(root) if root else ""
+    info = {"root": abs_root, "exists": bool(abs_root and os.path.isdir(abs_root)),
+            "targets": [], "candidates": [], "protected": [], "hard_protected": [],
+            "report_only": [],
+            "report_only_totals": {"name": CODEX_REPORT_ONLY, "path": "", "exists": False,
+                                   "bytes": 0, "mib": 0.0, "files": 0, "rows": 0,
+                                   "latest_mtime": ""}}
+    for name in CODEX_HARD_PROTECTED:
+        hp = os.path.join(abs_root, name) if abs_root else ""
+        info["hard_protected"].append({"name": name, "path": hp,
+                                        "present": bool(hp and os.path.lexists(hp))})
+    if not info["exists"]:
+        return info
+    for tname in CODEX_SAFE_TARGETS:
+        tpath = os.path.join(abs_root, tname)
+        tm = _measure_agent_tree(tpath)
+        target = {"name": tname, "path": tpath, "exists": tm["exists"], "bytes": tm["bytes"],
+                  "files": tm["files"], "newest_mtime": _iso_from_ts(tm["newest_mtime"]),
+                  "candidate_count": 0, "candidate_bytes": 0}
+        if tm["exists"] and os.path.isdir(tpath):
+            stack = [tpath]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        entries = sorted(list(it), key=lambda x: x.name.lower())
+                except OSError:
+                    continue
+                for e in entries:
+                    try:
+                        if _is_reparse_or_link(e):
+                            continue
+                        if is_codex_hard_protected_name(e.name):
+                            entry = {"provider": "codex", "path": e.path, "name": e.name,
+                                     "reason": "CODEX_HARD_PROTECTED"}
+                            info["protected"].append(entry)
+                            protected_out.append(entry)
+                            continue
+                        em = _measure_agent_tree(e.path)
+                        if not em["exists"]:
+                            continue
+                        if em["newest_mtime"] < cutoff:
+                            isdir = e.is_dir(follow_symlinks=False)
+                            cand = _agent_candidate("codex", abs_root, e.path,
+                                                    "dir" if isdir else "file", em["bytes"],
+                                                    em["files"], em["newest_mtime"], now_ts,
+                                                    f"codex:{tname}", "STALE_CODEX_TARGET")
+                            info["candidates"].append(cand)
+                            target["candidate_count"] += 1
+                            target["candidate_bytes"] += cand["bytes"]
+                        elif e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                    except OSError:
+                        continue
+        info["targets"].append(target)
+    rpath = os.path.join(abs_root, CODEX_REPORT_ONLY)
+    rm = _measure_agent_tree(rpath)
+    totals = info["report_only_totals"]
+    totals["path"] = rpath
+    totals["exists"] = rm["exists"]
+    totals["bytes"] = int(rm["bytes"])
+    totals["mib"] = round(rm["bytes"] / (1024.0 * 1024.0), 2)
+    totals["files"] = int(rm["files"])
+    totals["latest_mtime"] = _iso_from_ts(rm["newest_mtime"])
+    rows = []
+    if rm["exists"] and os.path.isdir(rpath):
+        try:
+            with os.scandir(rpath) as it:
+                entries = [e for e in it if not _is_reparse_or_link(e)]
+        except OSError:
+            entries = []
+        for e in entries:
+            em = _measure_agent_tree(e.path)
+            if not em["exists"]:
+                continue
+            rows.append({"name": e.name, "path": e.path,
+                         "kind": "dir" if e.is_dir(follow_symlinks=False) else "file",
+                         "bytes": int(em["bytes"]),
+                         "mib": round(em["bytes"] / (1024.0 * 1024.0), 2),
+                         "files": int(em["files"]),
+                         "latest_mtime": _iso_from_ts(em["newest_mtime"])})
+    rows.sort(key=lambda r: (-r["bytes"], r["name"].lower()))
+    info["report_only"] = rows
+    totals["rows"] = len(rows)
+    return info
+
+
+def analyze_agent_sessions(claude_root: Optional[str] = None, codex_root: Optional[str] = None, *,
+                           providers: Iterable[str] = ("claude", "codex"),
+                           keep_days: int = DEFAULT_AGENT_KEEP_DAYS,
+                           project_filter: str = "*",
+                           now: Optional[float] = None) -> dict:
+    """Read-only plan for Claude/Codex session cleanup. Nothing is deleted here.
+    Report-only (.chatgpt-projects) and hard-protected items are never candidates."""
+    now_ts = time.time() if now is None else float(now)
+    prov: list[str] = []
+    for p in providers:
+        p = str(p).strip().lower()
+        if p and p not in prov:
+            prov.append(p)
+    unknown = [p for p in prov if p not in ("claude", "codex")]
+    if unknown:
+        raise ValueError(f"unknown provider(s): {', '.join(unknown)} (supported: claude, codex)")
+    home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    croot = claude_root if claude_root is not None else os.path.join(home, ".claude")
+    xroot = codex_root if codex_root is not None else os.path.join(home, ".codex")
+    protected_all: list[dict] = []
+    result: dict = {
+        "mode": "AgentSessions",
+        "scanned_at": _iso_from_ts(now_ts),
+        "providers": prov,
+        "keep_days": int(keep_days),
+        "project_filter": project_filter,
+        "read_only": True,
+        "dry_run": True,
+        "applied": False,
+        "claude": None,
+        "codex": None,
+        "candidates": [],
+        "candidate_count": 0,
+        "candidate_bytes": 0,
+        "claude_candidate_count": 0,
+        "codex_candidate_count": 0,
+        "report_only_count": 0,
+        "report_only_bytes": 0,
+        "report_only_files": 0,
+        "protected_count": 0,
+        "all_protected": [],
+    }
+    if "claude" in prov:
+        result["claude"] = _scan_claude_agent(croot, keep_days=int(keep_days),
+                                              project_filter=project_filter, now_ts=now_ts,
+                                              protected_out=protected_all)
+        result["candidates"].extend(result["claude"]["candidates"])
+        result["claude_candidate_count"] = len(result["claude"]["candidates"])
+    if "codex" in prov:
+        result["codex"] = _scan_codex_agent(xroot, keep_days=int(keep_days), now_ts=now_ts,
+                                            protected_out=protected_all)
+        result["candidates"].extend(result["codex"]["candidates"])
+        result["codex_candidate_count"] = len(result["codex"]["candidates"])
+        result["report_only_count"] = len(result["codex"]["report_only"])
+        result["report_only_bytes"] = int(result["codex"]["report_only_totals"]["bytes"])
+        result["report_only_files"] = int(result["codex"]["report_only_totals"]["files"])
+    result["candidates"].sort(key=lambda c: (-c["bytes"], c["path"].lower()))
+    result["candidate_count"] = len(result["candidates"])
+    result["candidate_bytes"] = sum(c["bytes"] for c in result["candidates"])
+    result["protected_count"] = len(protected_all)
+    result["all_protected"] = protected_all
+    result["note"] = ("DRY-RUN only - pass --apply / -Apply to delete. "
+                      "Protected, recent and report-only items are never touched.")
+    return result
+
+
+def _collect_archive_files(result: dict) -> list[tuple[str, str]]:
+    files: list[tuple[str, str]] = []
+    for c in result["candidates"]:
+        if c["kind"] == "file":
+            files.append((c["arcname"], c["path"]))
+        else:
+            base_arc = c["arcname"].rstrip("/")
+            stack = [c["path"]]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        entries = sorted(list(it), key=lambda x: x.name.lower())
+                except OSError:
+                    continue
+                for e in entries:
+                    try:
+                        if _is_reparse_or_link(e):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            rel = os.path.relpath(e.path, c["path"]).replace(os.sep, "/")
+                            files.append((base_arc + "/" + rel, e.path))
+                    except OSError:
+                        continue
+    return files
+
+
+def _verify_agent_archive(zip_path: str, expected: dict[str, tuple[int, str]]) -> tuple[bool, str]:
+    """Re-open the ZIP and compare member bytes + SHA-256 against pre-archive source hashes."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = zf.namelist()
+            if len(names) != len(expected) or set(names) != set(expected.keys()):
+                return False, f"member set mismatch ({len(names)} vs {len(expected)})"
+            for name in names:
+                exp_size, exp_hash = expected[name]
+                h = hashlib.sha256()
+                size = 0
+                with zf.open(name, "r") as fh:
+                    while True:
+                        chunk = fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        h.update(chunk)
+                if size != exp_size or h.hexdigest().lower() != exp_hash.lower():
+                    return False, f"hash mismatch: {name}"
+    except Exception as exc:  # noqa: BLE001 - any archive/read failure is a verification failure
+        return False, f"{type(exc).__name__}: {exc}"
+    return True, ""
+
+
+def _is_within(path: str, root: str) -> bool:
+    try:
+        p = os.path.normcase(os.path.abspath(path))
+        r = os.path.normcase(os.path.abspath(root))
+        return p == r or p.startswith(r.rstrip("\\/") + os.sep)
+    except (OSError, ValueError):
+        return False
+
+
+def execute_agent_sessions(plan: dict, *, apply: bool = False,
+                           archive_to: Optional[str] = None) -> dict:
+    """Apply or dry-run an AgentSessions plan. Deletes ONLY when apply=True.
+    With archive_to: ZIP -> SHA-256 round-trip verify -> only then delete."""
+    result = json.loads(json.dumps(plan))  # deep copy
+    result["applied"] = False
+    result["deleted_count"] = 0
+    result["deleted_bytes"] = 0
+    result["errors"] = []
+    result["archive"] = None
+    if not apply:
+        if archive_to:
+            result["archive"] = {"path": os.path.abspath(archive_to),
+                                 "created": False, "verified": False,
+                                 "note": "DRY-RUN - archive not created"}
+        return result
+    roots: dict[str, str] = {}
+    if result.get("claude"):
+        roots["claude"] = result["claude"]["root"]
+    if result.get("codex"):
+        roots["codex"] = result["codex"]["root"]
+    protected_paths = {os.path.normcase(os.path.abspath(p["path"]))
+                       for p in result.get("all_protected", [])}
+    valid: list[dict] = []
+    for c in result["candidates"]:
+        root = roots.get(c["provider"], "")
+        if (not root or not _is_within(c["path"], root)
+                or os.path.normcase(os.path.abspath(c["path"])) in protected_paths):
+            result["errors"].append(f"REFUSED: {c['path']}")
+            c["status"] = "refused"
+            continue
+        valid.append(c)
+    if archive_to:
+        archive_path = os.path.abspath(archive_to)
+        parent = os.path.dirname(archive_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.exists(archive_path):
+            os.remove(archive_path)
+        files = _collect_archive_files({**result, "candidates": valid})
+        expected: dict[str, tuple[int, str]] = {}
+        for arc, src in files:
+            expected[arc] = (os.path.getsize(src), _sha256_file(src))
+        import zipfile
+        try:
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for arc, src in files:
+                    zf.write(src, arc)
+        except Exception as exc:  # noqa: BLE001
+            result["archive"] = {"path": archive_path, "created": False, "verified": False,
+                                 "error": f"{type(exc).__name__}: {exc}"}
+            result["errors"].append("ARCHIVE_WRITE_FAILED")
+            return result
+        verified, verr = _verify_agent_archive(archive_path, expected)
+        result["archive"] = {"path": archive_path, "bytes": os.path.getsize(archive_path),
+                             "sha256": _sha256_file(archive_path), "verified": bool(verified),
+                             "member_count": len(files), "created": True}
+        if not verified:
+            result["archive"]["error"] = verr
+            result["errors"].append("ARCHIVE_VERIFY_FAILED: " + verr)
+            return result
+    for c in valid:
+        if not os.path.lexists(c["path"]):
+            c["status"] = "missing"
+            continue
+        try:
+            if c["kind"] == "dir":
+                shutil.rmtree(c["path"])
+            else:
+                os.unlink(c["path"])
+            c["status"] = "deleted"
+            result["deleted_count"] += 1
+            result["deleted_bytes"] += int(c["bytes"])
+        except OSError as exc:
+            c["status"] = "error"
+            result["errors"].append(f"{c['path']}: {exc}")
+    result["applied"] = True
+    result["dry_run"] = False
+    result["note"] = ("APPLIED - verified archive created before deletion." if archive_to
+                      else "APPLIED - candidate deletion completed.")
+    return result
+
+
+def render_agent_sessions_report(result: dict) -> str:
+    dry = not result.get("applied", False)
+    label = "DRY-RUN" if dry else "APPLY"
+    lines = [f"=== win-sweep AgentSessions ({label}) ===  keepDays {result['keep_days']} · "
+             f"providers {','.join(result.get('providers', []))} · filter {result.get('project_filter', '*')}"]
+    cl = result.get("claude")
+    if cl is not None:
+        ccnt = len(cl.get("candidates", []))
+        cbytes = sum(c["bytes"] for c in cl.get("candidates", []))
+        tr = sum(int(p.get("transcripts", 0)) for p in cl.get("projects", []))
+        lines.append(f"Claude root: {cl['root']} · exists {cl['exists']} · projects {cl['project_count']} · "
+                     f"transcripts {tr} · candidates {ccnt} ({human_bytes(cbytes)})")
+    cx = result.get("codex")
+    if cx is not None:
+        xcnt = len(cx.get("candidates", []))
+        xbytes = sum(c["bytes"] for c in cx.get("candidates", []))
+        tot = cx.get("report_only_totals", {})
+        lines.append(f"Codex root: {cx['root']} · exists {cx['exists']} · candidates {xcnt} ({human_bytes(xbytes)}) · "
+                     f".chatgpt-projects report-only {tot.get('mib', 0.0):.2f} MiB ({tot.get('files', 0)} files)")
+    lines.append("")
+    for c in result.get("candidates", []):
+        tag = c.get("status", "planned")
+        lines.append(f"  [{tag:8}] {c['provider']:6} · {c['kind']:4} · {human_bytes(c['bytes'])} · "
+                     f"{c['age_days']:.1f}d · {c['bucket']} · {c['path']}")
+    if not result.get("candidates"):
+        lines.append("  (no stale candidates)")
+    for r in (cx or {}).get("report_only", [])[:10]:
+        lines.append(f"  [report-only] {CODEX_REPORT_ONLY}/{r['name']} · {r['mib']:.2f} MiB · "
+                     f"{r['files']} files · latest {r['latest_mtime']}")
+    for p in result.get("all_protected", [])[:20]:
+        lines.append(f"  [protected] {p['provider']} · {p['name']} ({p['reason']}) · {p['path']}")
+    if cx:
+        present = [h["name"] for h in cx.get("hard_protected", []) if h.get("present")]
+        if present:
+            lines.append("  [hard-protected, never touched] " + ", ".join(present))
+    arch = result.get("archive")
+    if arch:
+        if arch.get("verified"):
+            lines.append(f"Archive: {arch['path']} · {human_bytes(arch.get('bytes', 0))} · "
+                         f"sha256 {arch.get('sha256', '')} · verified ({arch.get('member_count', 0)} members)")
+        elif arch.get("created") is False:
+            lines.append(f"Archive: {arch['path']} (not created in dry-run)")
+        else:
+            lines.append(f"Archive: {arch.get('path', '')} · VERIFY FAILED · {arch.get('error', '')}")
+    if dry:
+        lines.append(f"Summary: {result['candidate_count']} candidates ({human_bytes(result['candidate_bytes'])}) · "
+                     f"report-only {result.get('report_only_files', 0)} files · protected {result.get('protected_count', 0)} · "
+                     f"nothing was deleted (DRY-RUN; pass -Apply to delete)")
+    else:
+        lines.append(f"Summary: deleted {result.get('deleted_count', 0)}/{result['candidate_count']} candidates "
+                     f"({human_bytes(result.get('deleted_bytes', 0))}) · errors {len(result.get('errors', []))}")
+        for e in result.get("errors", []):
+            lines.append("  ! " + e)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # 9. Safe PowerShell command generator (injection-resistant quoting)
 # ---------------------------------------------------------------------------
 
@@ -2679,6 +3349,38 @@ def _cmd_temp_dryrun(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_agent_sessions(args: argparse.Namespace) -> int:
+    providers = [p.strip().lower() for p in str(args.providers or "claude,codex").split(",") if p.strip()]
+    try:
+        plan = analyze_agent_sessions(args.claude_root, args.codex_root, providers=providers,
+                                      keep_days=args.keep_days, project_filter=args.project_filter)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    result = execute_agent_sessions(plan, apply=bool(args.apply), archive_to=args.archive_to)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_agent_sessions_report(result))
+    if result.get("errors"):
+        return 2
+    return 0
+
+
+def _cmd_highlights(args: argparse.Namespace) -> int:
+    result = analyze_storage_highlights(temp_root=args.temp_root, local_root=args.local_root,
+                                        brave_user_data=args.brave_user_data,
+                                        brave_warn_gib=args.brave_warn_gib,
+                                        vs_temp_warn_gib=args.vs_temp_warn_gib)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print("=== win-sweep Storage Highlights ===")
+        for line in render_storage_highlights(result):
+            print(line)
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cleaner_core.py", description="win-sweep cross-platform reference core")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2765,6 +3467,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     td.add_argument("--min-age-hours", type=float, default=24.0)
     td.add_argument("--json", action="store_true")
     td.set_defaults(func=_cmd_temp_dryrun)
+
+    ag = sub.add_parser("agent-sessions",
+                        help="v0.3 Claude/Codex session cleanup (dry-run default; --apply to delete)")
+    ag.add_argument("--providers", default="claude,codex")
+    ag.add_argument("--claude-root", default=None)
+    ag.add_argument("--codex-root", default=None)
+    ag.add_argument("--keep-days", type=int, default=DEFAULT_AGENT_KEEP_DAYS)
+    ag.add_argument("--project-filter", default="*")
+    ag.add_argument("--archive-to", default=None)
+    ag.add_argument("--apply", action="store_true")
+    ag.add_argument("--json", action="store_true")
+    ag.set_defaults(func=_cmd_agent_sessions)
+
+    hl = sub.add_parser("highlights", help="v0.3 Brave Service Worker Cache + VS Temp telemetry")
+    hl.add_argument("--temp-root", default=None)
+    hl.add_argument("--local-root", default=None)
+    hl.add_argument("--brave-user-data", default=None)
+    hl.add_argument("--brave-warn-gib", type=float, default=DEFAULT_BRAVE_SW_CACHE_WARN_GIB)
+    hl.add_argument("--vs-temp-warn-gib", type=float, default=DEFAULT_VS_TEMP_WARN_GIB)
+    hl.add_argument("--json", action="store_true")
+    hl.set_defaults(func=_cmd_highlights)
     return p
 
 
