@@ -29,6 +29,8 @@
     Orphans         : v0.2 orphan process report (stockfish* HIGH) - report only, never kills
     ArchiveVerify   : v0.2 retired-folder archive round-trip (SHA256.txt / ZIP member sha256 vs manifest / -DriveDir copy)
     TempDryRun      : v0.2 safe Temp cleanup dry-run (classify only; DiagOutputDir bypass files protected)
+    AgentSessions   : v0.3 Claude (.claude\projects) + Codex (.codex) session cleanup - DRY-RUN default; -Apply to delete
+    ClaudeProjects  : v0.3 alias for -Mode AgentSessions -Providers claude
 
 .PARAMETER Roots
     Scan roots. Defaults to the user profile (%USERPROFILE%).
@@ -127,7 +129,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun')]
+    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'AgentSessions', 'ClaudeProjects')]
     [string]$Mode = 'Status',
 
     [string[]]$Roots = @($env:USERPROFILE),
@@ -172,6 +174,15 @@ param(
     [double]$LowDiskFreeGiB = 100.0,
     [double]$HighMemoryPercent = 80.0,
     [int]$MinTempAgeHours = 24,
+    [string[]]$Providers = @('claude', 'codex'),
+    [string]$ProjectFilter = '*',
+    [int]$KeepDays = 7,
+    [string]$ArchiveTo = '',
+    [string]$ClaudeRoot = '',
+    [string]$CodexRoot = '',
+    [string]$BraveUserData = '',
+    [double]$BraveCacheWarnGiB = 5.0,
+    [double]$VSTempWarnGiB = 0.5,
     [switch]$Quiet,
     [switch]$InstallTask,
     [switch]$UninstallTask
@@ -229,6 +240,14 @@ $script:CategoryOrder = @{
     'SAFE_CACHE' = 0; 'REBUILDABLE_DEP' = 1; 'STALE_WORKTREE_OR_TMP' = 2
     'ORPHAN_CLONE_CHECK' = 3; 'NEVER_TOUCH' = 4
 }
+$script:AgentClaudeCacheDirNames = @('cache', '.cache', 'caches', '__pycache__', '.tmp', 'tmp')
+$script:AgentClaudeMemoryDirs = @('memory', 'memories')
+$script:CodexSafeTargets = @('.tmp', 'archived_sessions', 'cache', 'sessions', 'log', 'tmp')
+$script:CodexHardProtected = @(
+    'packages', 'plugins', '.sandbox-bin', '.sandbox', '.sandbox-secrets', 'sqlite',
+    'skills', 'memories', 'memories_v2', 'attachments', 'dictation-history',
+    'auth.json', 'config.toml', 'AGENTS.md', 'instructions.md', 'rules'
+)
 
 $script:GitAvailable = $null
 $script:GitStateCache = @{}
@@ -1290,10 +1309,7 @@ function Save-SweepSnapshot {
         errors = @($Scan.Errors | Select-Object -First 50)
     }
     $json = $snap | ConvertTo-Json -Depth 5 -Compress
-    $tmp = $file + '.tmp'
-    [System.IO.File]::WriteAllText($tmp, $json, $script:Utf8NoBom)
-    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
-    Move-Item -LiteralPath $tmp -Destination $file -Force
+    Write-TextFileAtomic -Path $file -Text $json -Encoding $script:Utf8NoBom
 
     # compact summary for Status mode
     $byCat = @{}
@@ -1314,7 +1330,7 @@ function Save-SweepSnapshot {
         findings_count = @($Scan.Findings).Count
     }
     $sumFile = [System.IO.Path]::Combine($SnapshotDir, 'last-summary.json')
-    [System.IO.File]::WriteAllText($sumFile, ($summary | ConvertTo-Json -Depth 4 -Compress), $script:Utf8NoBom)
+    Write-TextFileAtomic -Path $sumFile -Text ($summary | ConvertTo-Json -Depth 4 -Compress) -Encoding $script:Utf8NoBom
 
     # keep only the 30 newest snapshots
     $all = @(Get-SnapshotFileList -Dir $SnapshotDir)
@@ -1327,7 +1343,7 @@ function Save-SweepSnapshot {
 }
 
 function Write-ScanReport {
-    param($Scan, $Delta, [string]$SnapshotFile, [int]$TopN)
+    param($Scan, $Delta, [string]$SnapshotFile, [int]$TopN, $Highlights = $null)
     $lines = New-Object 'System.Collections.Generic.List[string]'
     $lines.Add(('=== win-sweep Scan === roots {0} · total {1} · files {2:N0} · took {3:0.00}s' -f $Scan.Roots.Count, (Format-ByteSize $Scan.TotalBytes), $Scan.TotalFiles, $Scan.ScanSeconds))
     $reclaim = 0L
@@ -1357,6 +1373,9 @@ function Write-ScanReport {
     }
     if (@($Scan.Errors).Count -gt 0) {
         $lines.Add(('{0} read errors (e.g. {1})' -f @($Scan.Errors).Count, $Scan.Errors[0]))
+    }
+    if ($null -ne $Highlights) {
+        foreach ($hl in @(Format-StorageHighlightLines -Highlights $Highlights)) { $lines.Add([string]$hl) }
     }
     if ($null -ne $Delta) {
         $lines.Add('')
@@ -1692,15 +1711,32 @@ function Test-DiagBypassFile {
 }
 
 function Write-TextFileAtomic {
+    # Harvested from LEGACY_MONITORS_BACKUP_20261231 (MemoryMonitor .tmp leak): a failed
+    # [IO.File]::Replace must never leave the temp file behind (try/finally cleanup).
     param([string]$Path, [string]$Text, [System.Text.Encoding]$Encoding)
     $dir = [System.IO.Path]::GetDirectoryName($Path)
     if (-not [string]::IsNullOrEmpty($dir) -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
         [void][System.IO.Directory]::CreateDirectory($dir)
     }
-    $tmp = $Path + '.tmp'
-    [System.IO.File]::WriteAllText($tmp, $Text, $Encoding)
-    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    $suffix = [guid]::NewGuid().ToString('N')
+    $tmp = $Path + '.' + $suffix + '.tmp'
+    $backup = $Path + '.' + $suffix + '.replace-backup'
+    try {
+        [System.IO.File]::WriteAllText($tmp, $Text, $Encoding)
+        if ([System.IO.File]::Exists($Path)) {
+            [System.IO.File]::Replace($tmp, $Path, $backup)
+            if ([System.IO.File]::Exists($backup)) { [System.IO.File]::Delete($backup) }
+        } else {
+            [System.IO.File]::Move($tmp, $Path)
+        }
+    } finally {
+        if ([System.IO.File]::Exists($tmp)) {
+            try { [System.IO.File]::Delete($tmp) } catch { }
+        }
+        if ([System.IO.File]::Exists($backup)) {
+            try { [System.IO.File]::Delete($backup) } catch { }
+        }
+    }
 }
 
 function Read-JsonlObjects {
@@ -1748,6 +1784,7 @@ function Get-StorageMonitorTargets {
         @{ key = 'actions_runner'; name = 'actions-runner'; path = (Join-Path $user 'actions-runner'); limit = 5.0; note = 'self-hosted runner work dirs' }
         @{ key = 'lucas_chess_r'; name = 'LucasChessR'; path = (Join-Path $local 'Programs\LucasChessR'); limit = 1.0; note = 'chess GUI (book db + engines)' }
         @{ key = 'brave_cache'; name = 'Brave Cache'; path = (Join-Path $local 'BraveSoftware\Brave-Browser\User Data\Default\Cache'); limit = 5.0; note = 'Brave HTTP cache' }
+        @{ key = 'brave_sw_cache'; name = 'Brave Service Worker Cache'; path = (Join-Path $local 'BraveSoftware\Brave-Browser\User Data\Default\Service Worker\CacheStorage'); limit = 5.0; note = 'Brave service worker CacheStorage (>5 GiB warning)' }
         @{ key = 'codex_runtimes'; name = 'Codex Runtimes'; path = (Join-Path $user '.cache\codex-runtimes'); limit = 3.0; note = 'Codex runtime cache' }
         @{ key = 'puccinialin'; name = 'puccinialin'; path = (Join-Path $local 'puccinialin'); limit = 2.0; note = 'Rust build cache' }
         @{ key = 'codex_projects'; name = 'Codex Projects'; path = (Join-Path $user '.codex\.chatgpt-projects'); limit = 15.0; note = 'Codex project workspaces (review only)' }
@@ -1925,6 +1962,642 @@ function Invoke-StorageMonitor {
     if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 6); return }
     if ($Quiet) { return }
     Write-Output (Get-StorageMonitorReportText -Result $result)
+}
+
+# --- v0.3 AgentSessions (.claude / .codex) + harvested telemetry --------------
+
+function Convert-TicksToIsoUtc {
+    param([long]$Ticks)
+    if ($Ticks -le 0) { return '' }
+    return ([datetime]::new([long]$Ticks)).ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+function Measure-AgentTree {
+    # Reparse-safe stat-only measurement (never opens file contents).
+    param([string]$Path)
+    $res = [pscustomobject]@{ path = $Path; exists = $false; bytes = [long]0; files = 0; dirs = 0; newest_ticks = [long]0; state = 'OK'; skipped_links = 0 }
+    if ([string]::IsNullOrWhiteSpace($Path)) { $res.state = 'ABSENT'; return $res }
+    $full = $Path
+    try { $full = [System.IO.Path]::GetFullPath($Path) } catch { $res.state = 'INACCESSIBLE'; return $res }
+    $res.path = $full
+    if (-not (Test-Path -LiteralPath $full)) { $res.state = 'ABSENT'; return $res }
+    $item = $null
+    try { $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop } catch { $res.state = 'INACCESSIBLE'; return $res }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        $res.state = 'REPARSE_BLOCKED'; $res.skipped_links = 1; return $res
+    }
+    $res.exists = $true
+    if (-not $item.PSIsContainer) {
+        $res.bytes = [long]$item.Length
+        $res.files = 1
+        $res.newest_ticks = [long]$item.LastWriteTimeUtc.Ticks
+        return $res
+    }
+    $res.newest_ticks = [long]$item.LastWriteTimeUtc.Ticks
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($full)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $res.dirs = [int]$res.dirs + 1
+        $entries = @()
+        try {
+            $di = [System.IO.DirectoryInfo]::new($cur)
+            $entries = @($di.GetFileSystemInfos())
+        } catch { continue }
+        foreach ($e in $entries) {
+            if (Test-IsReparse -Entry $e) { $res.skipped_links = [int]$res.skipped_links + 1; continue }
+            try {
+                $ticks = [long]$e.LastWriteTimeUtc.Ticks
+                if ($ticks -gt $res.newest_ticks) { $res.newest_ticks = $ticks }
+                if ($e -is [System.IO.DirectoryInfo]) {
+                    $stack.Push($e.FullName)
+                } else {
+                    $res.bytes += [long]$e.Length
+                    $res.files = [int]$res.files + 1
+                }
+            } catch { }
+        }
+    }
+    return $res
+}
+
+function Test-AgentClaudeProtected {
+    param([string]$Name, [string]$ParentName = '')
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $nl = $Name.ToLowerInvariant()
+    $pl = ''
+    if (-not [string]::IsNullOrWhiteSpace($ParentName)) { $pl = $ParentName.ToLowerInvariant() }
+    if ($nl -eq 'claude.md' -or $nl -eq 'memory.md') { return $true }
+    if ($nl.StartsWith('settings') -and $nl.EndsWith('.json')) { return $true }
+    if ($nl.Contains('memory') -and ($nl.EndsWith('.md') -or $nl.EndsWith('.json') -or $nl.EndsWith('.txt'))) { return $true }
+    if ($script:AgentClaudeMemoryDirs -contains $pl) { return $true }
+    if ($script:AgentClaudeMemoryDirs -contains $nl) { return $true }
+    return $false
+}
+
+function Test-AgentClaudeTreeHasProtected {
+    param([string]$Path)
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $entries = @()
+        try { $entries = @(([System.IO.DirectoryInfo]::new($cur)).GetFileSystemInfos()) } catch { continue }
+        $parent = [System.IO.Path]::GetFileName($cur)
+        foreach ($e in $entries) {
+            if (Test-IsReparse -Entry $e) { continue }
+            if (Test-AgentClaudeProtected -Name $e.Name -ParentName $parent) { return $true }
+            if ($e -is [System.IO.DirectoryInfo]) { $stack.Push($e.FullName) }
+        }
+    }
+    return $false
+}
+
+function Test-AgentCodexHardName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return ($script:CodexHardProtected -contains $Name.ToLowerInvariant())
+}
+
+function Get-AgentArcName {
+    param([string]$Provider, [string]$Root, [string]$Path)
+    $rel = [System.IO.Path]::GetFileName($Path)
+    try {
+        $r = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+        $p = [System.IO.Path]::GetFullPath($Path)
+        if ($p.StartsWith($r + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $rel = $p.Substring($r.Length).TrimStart('\')
+        }
+    } catch { }
+    $rel = $rel.Replace('\', '/')
+    return ($Provider + '/' + $rel)
+}
+
+function New-AgentCandidate {
+    param([string]$Provider, [string]$Root, [string]$Path, [string]$Kind, [long]$Bytes, [int]$Files, [long]$NewestTicks, [long]$NowTicks, [string]$Bucket, [string]$Reason)
+    $norm = ([System.IO.Path]::GetFullPath($Path)).Replace('\', '/').ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hashBytes = $null
+    try { $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($norm)) } finally { $sha.Dispose() }
+    $hex = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+    $ageDays = 0.0
+    if ($NewestTicks -gt 0) { $ageDays = [math]::Round(([double]($NowTicks - $NewestTicks) / 864000000000.0), 2); if ($ageDays -lt 0) { $ageDays = 0.0 } }
+    return [pscustomobject]@{
+        id = ('a_' + $hex.Substring(0, 8)); provider = $Provider; bucket = $Bucket; path = [System.IO.Path]::GetFullPath($Path)
+        kind = $Kind; bytes = [long]$Bytes; files = [int]$Files
+        newest_mtime = (Convert-TicksToIsoUtc -Ticks $NewestTicks); age_days = $ageDays
+        action = 'delete'; status = 'planned'; reason = $Reason
+        arcname = (Get-AgentArcName -Provider $Provider -Root $Root -Path $Path)
+    }
+}
+
+function Test-AgentPathWithin {
+    param([string]$Path, [string]$Root)
+    if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
+    try {
+        $p = [System.IO.Path]::GetFullPath($Path)
+        $r = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+        if ($p.Equals($r, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($p.StartsWith($r + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    } catch { return $false }
+    return $false
+}
+
+function Get-StorageHighlights {
+    # v0.3 harvested from LEGACY_MONITORS_BACKUP: Brave Service Worker Cache (>5 GiB warn)
+    # and VS Temp repeated installer folders (REPEATED_EXTRACTION). Stat only, never deletes.
+    $local = $env:LOCALAPPDATA
+    $braveUser = $BraveUserData
+    if ([string]::IsNullOrWhiteSpace($braveUser)) {
+        if (-not [string]::IsNullOrWhiteSpace($local)) { $braveUser = Join-Path $local 'BraveSoftware\Brave-Browser\User Data\Default' }
+    }
+    $braveCache = ''
+    if (-not [string]::IsNullOrWhiteSpace($braveUser)) { $braveCache = Join-Path $braveUser 'Service Worker\CacheStorage' }
+    $bm = Measure-AgentTree -Path $braveCache
+    $bExists = [bool]$bm.exists
+    $bBytes = [long]$bm.bytes
+    $bGib = [math]::Round(([double]$bBytes / 1GB), 3)
+    $bWarn = $false
+    if ($bExists -and ([double]$bBytes -gt ([double]$BraveCacheWarnGiB * 1GB))) { $bWarn = $true }
+    $bAlert = ''
+    if ($bWarn) { $bAlert = 'SIZE_LIMIT' }
+    $braveObj = [pscustomobject]@{
+        key = 'brave_sw_cache'; name = 'Brave Service Worker Cache'; path = $braveCache; exists = $bExists
+        bytes = $bBytes; gib = $bGib; files = [int]$bm.files; limit_gib = [double]$BraveCacheWarnGiB
+        state = $bm.state; warn = $bWarn; alert = $bAlert
+    }
+    $troot = $TempRoot
+    if ([string]::IsNullOrWhiteSpace($troot)) { $troot = $env:TEMP }
+    $vsList = [System.Collections.Generic.List[object]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($troot) -and (Test-Path -LiteralPath $troot -PathType Container)) {
+        $topDirs = @()
+        try { $topDirs = @(([System.IO.DirectoryInfo]::new($troot)).GetDirectories()) } catch { $topDirs = @() }
+        foreach ($d in $topDirs) {
+            if (Test-IsReparse -Entry $d) { continue }
+            $isVs = $false
+            if ($d.Name.ToLowerInvariant() -eq 'vs') { $isVs = $true }
+            else {
+                $setup = Join-Path $d.FullName 'setup.exe'
+                if ([System.IO.File]::Exists($setup)) {
+                    $fi = [System.IO.FileInfo]::new($setup)
+                    if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { $isVs = $true }
+                }
+            }
+            if (-not $isVs) { continue }
+            $vm = Measure-AgentTree -Path $d.FullName
+            $vsList.Add([pscustomobject]@{ name = $d.Name; path = $d.FullName; bytes = [long]$vm.bytes; files = [int]$vm.files; newest_mtime = (Convert-TicksToIsoUtc -Ticks ([long]$vm.newest_ticks)) })
+        }
+    }
+    $vsArr = @($vsList.ToArray())
+    $vsBytes = [long]0
+    foreach ($v in $vsArr) { $vsBytes += [long]$v.bytes }
+    $vsGib = [math]::Round(([double]$vsBytes / 1GB), 3)
+    $vsRepeated = ($vsArr.Count -ge 2)
+    $vsWarn = $false
+    if ($vsRepeated -or ([double]$vsBytes -ge ([double]$VSTempWarnGiB * 1GB))) { $vsWarn = $true }
+    $vsAlert = ''
+    if ($vsWarn) { $vsAlert = 'REPEATED_EXTRACTION' }
+    $vsObj = [pscustomobject]@{
+        temp_root = $troot; exists = [bool](-not [string]::IsNullOrWhiteSpace($troot) -and (Test-Path -LiteralPath $troot -PathType Container))
+        folder_count = $vsArr.Count; bytes = $vsBytes; gib = $vsGib; repeated = $vsRepeated; warn = $vsWarn
+        alert = $vsAlert; folders = $vsArr
+    }
+    return [pscustomobject]@{ brave_sw_cache = $braveObj; vs_temp = $vsObj }
+}
+
+function Format-StorageHighlightLines {
+    param($Highlights)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $b = $Highlights.brave_sw_cache
+    if ($b.exists) {
+        $btxt = ('Brave Service Worker Cache: {0:0.000} GiB / {1:g} GiB limit' -f [double]$b.gib, [double]$b.limit_gib)
+        if ($b.warn) { $btxt += ' [SIZE_LIMIT WARNING: > limit]' } else { $btxt += ' [OK]' }
+    } else {
+        $btxt = 'Brave Service Worker Cache: not found (0 B)'
+    }
+    $lines.Add($btxt)
+    $v = $Highlights.vs_temp
+    if ([int]$v.folder_count -gt 0) {
+        $vtxt = ('VS Temp: {0} installer folders, {1:0.000} GiB' -f [int]$v.folder_count, [double]$v.gib)
+        if ($v.warn) { $vtxt += ' [REPEATED_EXTRACTION WARNING]' } else { $vtxt += ' [OK]' }
+    } else {
+        $vtxt = 'VS Temp: no repeated installer folders (0 folders)'
+    }
+    $lines.Add($vtxt)
+    return $lines.ToArray()
+}
+
+function Invoke-AgentClaudeScan {
+    param([string]$Root, [int]$KeepDays, [string]$ProjectFilter, [datetime]$NowUtc, $ProtectedList)
+    $absRoot = ''
+    if (-not [string]::IsNullOrWhiteSpace($Root)) { try { $absRoot = [System.IO.Path]::GetFullPath($Root) } catch { $absRoot = $Root } }
+    $rootExists = $false
+    if ($absRoot -and (Test-Path -LiteralPath $absRoot -PathType Container)) { $rootExists = $true }
+    $candList = [System.Collections.Generic.List[object]]::new()
+    $projList = [System.Collections.Generic.List[object]]::new()
+    $protList = [System.Collections.Generic.List[object]]::new()
+    $projectsDir = ''
+    if ($absRoot) { $projectsDir = Join-Path $absRoot 'projects' }
+    if ($rootExists -and (Test-Path -LiteralPath $projectsDir -PathType Container)) {
+        $cutoffTicks = [long]$NowUtc.AddDays(-[double]$KeepDays).Ticks
+        $nowTicks = [long]$NowUtc.Ticks
+        $projDirs = @()
+        try { $projDirs = @(([System.IO.DirectoryInfo]::new($projectsDir)).GetDirectories() | Sort-Object Name) } catch { $projDirs = @() }
+        foreach ($pd in $projDirs) {
+            if (Test-IsReparse -Entry $pd) { continue }
+            if (-not ($pd.Name -like $ProjectFilter)) { continue }
+            $m = Measure-AgentTree -Path $pd.FullName
+            $stats = [pscustomobject]@{ name = $pd.Name; path = $pd.FullName; bytes = [long]$m.bytes; files = [int]$m.files; newest_mtime = (Convert-TicksToIsoUtc -Ticks ([long]$m.newest_ticks)); transcripts = 0; candidates = 0 }
+            $bucket = 'claude:' + $pd.Name
+            $stack = [System.Collections.Generic.Stack[string]]::new()
+            $stack.Push($pd.FullName)
+            while ($stack.Count -gt 0) {
+                $cur = $stack.Pop()
+                $entries = @()
+                try { $entries = @(([System.IO.DirectoryInfo]::new($cur)).GetFileSystemInfos() | Sort-Object Name) } catch { continue }
+                $parentName = [System.IO.Path]::GetFileName($cur)
+                foreach ($e in $entries) {
+                    if (Test-IsReparse -Entry $e) { continue }
+                    if ($e -is [System.IO.DirectoryInfo]) {
+                        $lowerName = $e.Name.ToLowerInvariant()
+                        if ($script:AgentClaudeCacheDirNames -contains $lowerName) {
+                            $hasProt = Test-AgentClaudeTreeHasProtected -Path $e.FullName
+                            if (-not $hasProt) {
+                                $cm = Measure-AgentTree -Path $e.FullName
+                                if ($cm.exists -and ([long]$cm.newest_ticks -lt $cutoffTicks)) {
+                                    $candList.Add((New-AgentCandidate -Provider 'claude' -Root $absRoot -Path $e.FullName -Kind 'dir' -Bytes ([long]$cm.bytes) -Files ([int]$cm.files) -NewestTicks ([long]$cm.newest_ticks) -NowTicks $nowTicks -Bucket $bucket -Reason 'STALE_CLAUDE_CACHE'))
+                                    $stats.candidates = [int]$stats.candidates + 1
+                                    continue
+                                }
+                            }
+                            $stack.Push($e.FullName)
+                        } else {
+                            $stack.Push($e.FullName)
+                        }
+                    } else {
+                        $size = [long]0
+                        $mtime = [long]0
+                        try { $size = [long]$e.Length; $mtime = [long]$e.LastWriteTimeUtc.Ticks } catch { continue }
+                        $lowerName = $e.Name.ToLowerInvariant()
+                        if ($lowerName.EndsWith('.jsonl')) { $stats.transcripts = [int]$stats.transcripts + 1 }
+                        if (Test-AgentClaudeProtected -Name $e.Name -ParentName $parentName) {
+                            $entry = [pscustomobject]@{ provider = 'claude'; path = $e.FullName; name = $e.Name; reason = 'CLAUDE_PROTECTED' }
+                            $protList.Add($entry)
+                            $ProtectedList.Add($entry)
+                            continue
+                        }
+                        if ($lowerName.EndsWith('.jsonl') -and ([long]$mtime -lt $cutoffTicks)) {
+                            $candList.Add((New-AgentCandidate -Provider 'claude' -Root $absRoot -Path $e.FullName -Kind 'file' -Bytes $size -Files 1 -NewestTicks $mtime -NowTicks $nowTicks -Bucket $bucket -Reason 'STALE_CLAUDE_TRANSCRIPT'))
+                            $stats.candidates = [int]$stats.candidates + 1
+                        }
+                    }
+                }
+            }
+            $projList.Add($stats)
+        }
+    }
+    return [pscustomobject]@{
+        root = $absRoot; exists = $rootExists; project_count = $projList.Count
+        projects = $projList.ToArray(); candidates = $candList.ToArray(); protected = $protList.ToArray()
+    }
+}
+
+function Invoke-AgentCodexScan {
+    param([string]$Root, [int]$KeepDays, [datetime]$NowUtc, $ProtectedList)
+    $absRoot = ''
+    if (-not [string]::IsNullOrWhiteSpace($Root)) { try { $absRoot = [System.IO.Path]::GetFullPath($Root) } catch { $absRoot = $Root } }
+    $rootExists = $false
+    if ($absRoot -and (Test-Path -LiteralPath $absRoot -PathType Container)) { $rootExists = $true }
+    $candList = [System.Collections.Generic.List[object]]::new()
+    $targetList = [System.Collections.Generic.List[object]]::new()
+    $protList = [System.Collections.Generic.List[object]]::new()
+    $hardList = [System.Collections.Generic.List[object]]::new()
+    $reportRows = [System.Collections.Generic.List[object]]::new()
+    foreach ($hname in $script:CodexHardProtected) {
+        $hp = ''
+        if ($absRoot) { $hp = Join-Path $absRoot $hname }
+        $present = $false
+        if ($hp) { $present = ([System.IO.File]::Exists($hp) -or [System.IO.Directory]::Exists($hp)) }
+        $hardList.Add([pscustomobject]@{ name = $hname; path = $hp; present = $present })
+    }
+    $totals = [pscustomobject]@{ name = '.chatgpt-projects'; path = ''; exists = $false; bytes = [long]0; mib = 0.0; files = 0; rows = 0; latest_mtime = '' }
+    if ($rootExists) {
+        $cutoffTicks = [long]$NowUtc.AddDays(-[double]$KeepDays).Ticks
+        $nowTicks = [long]$NowUtc.Ticks
+        foreach ($tname in $script:CodexSafeTargets) {
+            $tpath = Join-Path $absRoot $tname
+            $tm = Measure-AgentTree -Path $tpath
+            $target = [pscustomobject]@{ name = $tname; path = $tpath; exists = [bool]$tm.exists; bytes = [long]$tm.bytes; files = [int]$tm.files; newest_mtime = (Convert-TicksToIsoUtc -Ticks ([long]$tm.newest_ticks)); candidate_count = 0; candidate_bytes = [long]0 }
+            if ($tm.exists -and (Test-Path -LiteralPath $tpath -PathType Container)) {
+                $stack = [System.Collections.Generic.Stack[string]]::new()
+                $stack.Push($tpath)
+                while ($stack.Count -gt 0) {
+                    $cur = $stack.Pop()
+                    $entries = @()
+                    try { $entries = @(([System.IO.DirectoryInfo]::new($cur)).GetFileSystemInfos() | Sort-Object Name) } catch { continue }
+                    foreach ($e in $entries) {
+                        if (Test-IsReparse -Entry $e) { continue }
+                        if (Test-AgentCodexHardName -Name $e.Name) {
+                            $entry = [pscustomobject]@{ provider = 'codex'; path = $e.FullName; name = $e.Name; reason = 'CODEX_HARD_PROTECTED' }
+                            $protList.Add($entry)
+                            $ProtectedList.Add($entry)
+                            continue
+                        }
+                        $em = Measure-AgentTree -Path $e.FullName
+                        if (-not $em.exists) { continue }
+                        if ([long]$em.newest_ticks -lt $cutoffTicks) {
+                            $kind = 'file'
+                            if ($e -is [System.IO.DirectoryInfo]) { $kind = 'dir' }
+                            $cand = New-AgentCandidate -Provider 'codex' -Root $absRoot -Path $e.FullName -Kind $kind -Bytes ([long]$em.bytes) -Files ([int]$em.files) -NewestTicks ([long]$em.newest_ticks) -NowTicks $nowTicks -Bucket ('codex:' + $tname) -Reason 'STALE_CODEX_TARGET'
+                            $candList.Add($cand)
+                            $target.candidate_count = [int]$target.candidate_count + 1
+                            $target.candidate_bytes += [long]$cand.bytes
+                        } elseif ($e -is [System.IO.DirectoryInfo]) {
+                            $stack.Push($e.FullName)
+                        }
+                    }
+                }
+            }
+            $targetList.Add($target)
+        }
+        # REPORT-ONLY: .chatgpt-projects (never auto-deleted)
+        $rpath = Join-Path $absRoot '.chatgpt-projects'
+        $rm = Measure-AgentTree -Path $rpath
+        $totals.path = $rpath
+        $totals.exists = [bool]$rm.exists
+        $totals.bytes = [long]$rm.bytes
+        $totals.mib = [math]::Round(([double]$rm.bytes / 1MB), 2)
+        $totals.files = [int]$rm.files
+        $totals.latest_mtime = (Convert-TicksToIsoUtc -Ticks ([long]$rm.newest_ticks))
+        if ($rm.exists -and (Test-Path -LiteralPath $rpath -PathType Container)) {
+            $rowsRaw = @()
+            try { $rowsRaw = @(([System.IO.DirectoryInfo]::new($rpath)).GetFileSystemInfos()) } catch { $rowsRaw = @() }
+            foreach ($e in $rowsRaw) {
+                if (Test-IsReparse -Entry $e) { continue }
+                $em = Measure-AgentTree -Path $e.FullName
+                if (-not $em.exists) { continue }
+                $kind = 'file'
+                if ($e -is [System.IO.DirectoryInfo]) { $kind = 'dir' }
+                $reportRows.Add([pscustomobject]@{ name = $e.Name; path = $e.FullName; kind = $kind; bytes = [long]$em.bytes; mib = [math]::Round(([double]$em.bytes / 1MB), 2); files = [int]$em.files; latest_mtime = (Convert-TicksToIsoUtc -Ticks ([long]$em.newest_ticks)) })
+            }
+        }
+    }
+    $rowsSorted = @($reportRows.ToArray() | Sort-Object -Property bytes -Descending)
+    $totals.rows = $rowsSorted.Count
+    return [pscustomobject]@{
+        root = $absRoot; exists = $rootExists; targets = $targetList.ToArray(); candidates = $candList.ToArray()
+        protected = $protList.ToArray(); hard_protected = $hardList.ToArray(); report_only = $rowsSorted
+        report_only_totals = $totals
+    }
+}
+
+function New-AgentArchive {
+    param($Candidates, [string]$ArchivePath)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $res = [pscustomobject]@{ path = $ArchivePath; created = $false; verified = $false; bytes = [long]0; sha256 = ''; member_count = 0; error = '' }
+    $parent = [System.IO.Path]::GetDirectoryName($ArchivePath)
+    if (-not [string]::IsNullOrEmpty($parent) -and -not [System.IO.Directory]::Exists($parent)) { [void][System.IO.Directory]::CreateDirectory($parent) }
+    if ([System.IO.File]::Exists($ArchivePath)) { [System.IO.File]::Delete($ArchivePath) }
+    $files = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in @($Candidates)) {
+        if ($c.kind -eq 'file') {
+            $files.Add([pscustomobject]@{ src = [string]$c.path; arc = [string]$c.arcname })
+        } else {
+            $baseArc = ([string]$c.arcname).TrimEnd('/')
+            $basePath = [string]$c.path
+            $stack = [System.Collections.Generic.Stack[string]]::new()
+            $stack.Push($basePath)
+            while ($stack.Count -gt 0) {
+                $cur = $stack.Pop()
+                $entries = @()
+                try { $entries = @(([System.IO.DirectoryInfo]::new($cur)).GetFileSystemInfos() | Sort-Object Name) } catch { continue }
+                foreach ($e in $entries) {
+                    if (Test-IsReparse -Entry $e) { continue }
+                    if ($e -is [System.IO.DirectoryInfo]) { $stack.Push($e.FullName) }
+                    else {
+                        $rel = $e.FullName.Substring($basePath.Length).TrimStart('\').Replace('\', '/')
+                        $files.Add([pscustomobject]@{ src = $e.FullName; arc = ($baseArc + '/' + $rel) })
+                    }
+                }
+            }
+        }
+    }
+    $expected = @{}
+    try {
+        $zip = [System.IO.Compression.ZipFile]::Open($ArchivePath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($f in $files.ToArray()) {
+                $h = (Get-FileHash -LiteralPath $f.src -Algorithm SHA256).Hash.ToLowerInvariant()
+                $len = (Get-Item -LiteralPath $f.src -Force).Length
+                $expected[$f.arc] = [pscustomobject]@{ size = [long]$len; sha256 = $h }
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.src, $f.arc)
+            }
+        } finally { $zip.Dispose() }
+    } catch {
+        $res.error = $_.Exception.Message
+        return $res
+    }
+    $res.created = $true
+    $res.member_count = $files.Count
+    $res.bytes = [long](Get-Item -LiteralPath $ArchivePath).Length
+    $res.sha256 = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $verifyOk = $true
+    $verifyErr = ''
+    try {
+        $zipRead = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        try {
+            $entryList = $zipRead.Entries
+            if ($entryList.Count -ne $files.Count) { $verifyOk = $false; $verifyErr = ('member count mismatch: ' + $entryList.Count + ' vs ' + $files.Count) }
+            foreach ($entry in $entryList) {
+                if (-not $verifyOk) { break }
+                if (-not $expected.ContainsKey($entry.FullName)) { $verifyOk = $false; $verifyErr = ('unexpected member: ' + $entry.FullName); break }
+                $exp = $expected[$entry.FullName]
+                if ([long]$entry.Length -ne [long]$exp.size) { $verifyOk = $false; $verifyErr = ('size mismatch: ' + $entry.FullName); break }
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                $stream = $entry.Open()
+                $hashBytes = $null
+                try { $hashBytes = $sha.ComputeHash($stream) } finally { $stream.Dispose(); $sha.Dispose() }
+                $hex = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+                if ($hex -ne $exp.sha256) { $verifyOk = $false; $verifyErr = ('hash mismatch: ' + $entry.FullName); break }
+            }
+        } finally { $zipRead.Dispose() }
+    } catch {
+        $verifyOk = $false
+        $verifyErr = $_.Exception.Message
+    }
+    $res.verified = $verifyOk
+    if (-not $verifyOk) { $res.error = $verifyErr }
+    return $res
+}
+
+function Format-AgentSessionsText {
+    param($Result)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $label = 'DRY-RUN'
+    if ($Result.applied) { $label = 'APPLY' }
+    $provTxt = @($Result.providers) -join ','
+    $lines.Add(('=== win-sweep AgentSessions ({0}) ===  keepDays {1} · providers {2} · filter {3}' -f $label, [int]$Result.keep_days, $provTxt, [string]$Result.project_filter))
+    if ($null -ne $Result.claude) {
+        $cl = $Result.claude
+        $ccnt = @($cl.candidates).Count
+        $cbytes = [long]0
+        foreach ($c in @($cl.candidates)) { $cbytes += [long]$c.bytes }
+        $tr = 0
+        foreach ($p in @($cl.projects)) { $tr += [int]$p.transcripts }
+        $lines.Add(('Claude root: {0} · exists {1} · projects {2} · transcripts {3} · candidates {4} ({5})' -f $cl.root, $cl.exists, [int]$cl.project_count, $tr, $ccnt, (Format-ByteSize $cbytes)))
+    }
+    if ($null -ne $Result.codex) {
+        $cx = $Result.codex
+        $xcnt = @($cx.candidates).Count
+        $xbytes = [long]0
+        foreach ($c in @($cx.candidates)) { $xbytes += [long]$c.bytes }
+        $tot = $cx.report_only_totals
+        $lines.Add(('Codex root: {0} · exists {1} · candidates {2} ({3}) · .chatgpt-projects report-only {4:0.00} MiB ({5} files)' -f $cx.root, $cx.exists, $xcnt, (Format-ByteSize $xbytes), [double]$tot.mib, [int]$tot.files))
+    }
+    $lines.Add('')
+    foreach ($c in @($Result.candidates)) {
+        $lines.Add(('  [{0,-8}] {1,-6} · {2,-4} · {3} · {4:0.0}d · {5} · {6}' -f [string]$c.status, [string]$c.provider, [string]$c.kind, (Format-ByteSize ([long]$c.bytes)), [double]$c.age_days, [string]$c.bucket, [string]$c.path))
+    }
+    if (@($Result.candidates).Count -eq 0) { $lines.Add('  (no stale candidates)') }
+    if ($null -ne $Result.codex) {
+        $shown = 0
+        foreach ($r in @($Result.codex.report_only)) {
+            if ($shown -ge 10) { break }
+            $lines.Add(('  [report-only] .chatgpt-projects/{0} · {1:0.00} MiB · {2} files · latest {3}' -f [string]$r.name, [double]$r.mib, [int]$r.files, [string]$r.latest_mtime))
+            $shown++
+        }
+        $present = [System.Collections.Generic.List[string]]::new()
+        foreach ($h in @($Result.codex.hard_protected)) { if ($h.present) { $present.Add([string]$h.name) } }
+        if ($present.Count -gt 0) { $lines.Add('  [hard-protected, never touched] ' + ($present.ToArray() -join ', ')) }
+    }
+    $shownP = 0
+    foreach ($p in @($Result.all_protected)) {
+        if ($shownP -ge 20) { break }
+        $lines.Add(('  [protected] {0} · {1} ({2}) · {3}' -f [string]$p.provider, [string]$p.name, [string]$p.reason, [string]$p.path))
+        $shownP++
+    }
+    if ($null -ne $Result.archive) {
+        $a = $Result.archive
+        if ($a.verified) { $lines.Add(('Archive: {0} · {1} · sha256 {2} · verified ({3} members)' -f [string]$a.path, (Format-ByteSize ([long]$a.bytes)), [string]$a.sha256, [int]$a.member_count)) }
+        elseif ($a.created -eq $false) { $lines.Add(('Archive: {0} (not created in dry-run)' -f [string]$a.path)) }
+        else { $lines.Add(('Archive: {0} · VERIFY FAILED · {1}' -f [string]$a.path, [string]$a.error)) }
+    }
+    if (-not $Result.applied) {
+        $lines.Add(('Summary: {0} candidates ({1}) · report-only {2} files · protected {3} · nothing was deleted (DRY-RUN; pass -Apply to delete)' -f [int]$Result.candidate_count, (Format-ByteSize ([long]$Result.candidate_bytes)), [int]$Result.report_only_files, [int]$Result.protected_count))
+    } else {
+        $lines.Add(('Summary: deleted {0}/{1} candidates ({2}) · errors {3}' -f [int]$Result.deleted_count, [int]$Result.candidate_count, (Format-ByteSize ([long]$Result.deleted_bytes)), @($Result.errors).Count))
+        foreach ($e in @($Result.errors)) { $lines.Add('  ! ' + [string]$e) }
+    }
+    return ($lines -join "`n")
+}
+
+function Get-AgentProvidersNormalized {
+    param([string[]]$Values)
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($v in @($Values)) {
+        foreach ($part in ([string]$v).Split(',')) {
+            $p = $part.Trim().ToLowerInvariant()
+            if (-not $p) { continue }
+            if ($p -ne 'claude' -and $p -ne 'codex') { throw ('Unknown provider: ' + $p + ' (supported: claude, codex)') }
+            if (-not $out.Contains($p)) { $out.Add($p) }
+        }
+    }
+    if ($out.Count -eq 0) { $out.Add('claude'); $out.Add('codex') }
+    return $out.ToArray()
+}
+
+function Invoke-AgentSessionsMode {
+    $nowUtc = [datetime]::UtcNow
+    $providersNorm = @(Get-AgentProvidersNormalized -Values $Providers)
+    $home = $env:USERPROFILE
+    $croot = $ClaudeRoot
+    if ([string]::IsNullOrWhiteSpace($croot)) { $croot = Join-Path $home '.claude' }
+    $xroot = $CodexRoot
+    if ([string]::IsNullOrWhiteSpace($xroot)) { $xroot = Join-Path $home '.codex' }
+    $protectedAll = [System.Collections.Generic.List[object]]::new()
+    $claudeInfo = $null
+    $codexInfo = $null
+    $allCandidates = [System.Collections.Generic.List[object]]::new()
+    $isDry = $true
+    if ($Apply -and (-not $WhatIfPreference)) { $isDry = $false }
+    if ($providersNorm -contains 'claude') {
+        $claudeInfo = Invoke-AgentClaudeScan -Root $croot -KeepDays $KeepDays -ProjectFilter $ProjectFilter -NowUtc $nowUtc -ProtectedList $protectedAll
+        foreach ($c in @($claudeInfo.candidates)) { $allCandidates.Add($c) }
+    }
+    if ($providersNorm -contains 'codex') {
+        $codexInfo = Invoke-AgentCodexScan -Root $xroot -KeepDays $KeepDays -NowUtc $nowUtc -ProtectedList $protectedAll
+        foreach ($c in @($codexInfo.candidates)) { $allCandidates.Add($c) }
+    }
+    $sortedCandidates = @($allCandidates.ToArray() | Sort-Object -Property @{ Expression = 'bytes'; Descending = $true }, @{ Expression = 'path'; Descending = $false })
+    $candBytes = [long]0
+    foreach ($c in $sortedCandidates) { $candBytes += [long]$c.bytes }
+    $result = [pscustomobject]@{
+        mode = 'AgentSessions'; scanned_at = (Convert-TicksToIsoUtc -Ticks ([long]$nowUtc.Ticks)); providers = $providersNorm
+        keep_days = [int]$KeepDays; project_filter = $ProjectFilter; read_only = $true; dry_run = $isDry; applied = $false
+        claude = $claudeInfo; codex = $codexInfo; candidates = $sortedCandidates; candidate_count = $sortedCandidates.Count
+        candidate_bytes = $candBytes; report_only_count = 0; report_only_bytes = [long]0; report_only_files = 0
+        protected_count = $protectedAll.Count; all_protected = $protectedAll.ToArray(); deleted_count = 0; deleted_bytes = [long]0
+        errors = @(); archive = $null
+        note = 'DRY-RUN only - pass -Apply to delete. Protected, recent and report-only items are never touched.'
+    }
+    if ($null -ne $codexInfo) {
+        $result.report_only_count = @($codexInfo.report_only).Count
+        $result.report_only_bytes = [long]$codexInfo.report_only_totals.bytes
+        $result.report_only_files = [int]$codexInfo.report_only_totals.files
+    }
+    if ($isDry -and (-not [string]::IsNullOrWhiteSpace($ArchiveTo))) {
+        $dryArchivePath = $ArchiveTo
+        try { $dryArchivePath = [System.IO.Path]::GetFullPath($ArchiveTo) } catch { $dryArchivePath = $ArchiveTo }
+        $result.archive = [pscustomobject]@{ path = $dryArchivePath; created = $false; verified = $false; note = 'DRY-RUN - archive not created' }
+    }
+    $exitCode = 0
+    if (-not $isDry) {
+        $errors = [System.Collections.Generic.List[string]]::new()
+        $archiveFailed = $false
+        if (-not [string]::IsNullOrWhiteSpace($ArchiveTo)) {
+            $archivePathFull = $ArchiveTo
+            try { $archivePathFull = [System.IO.Path]::GetFullPath($ArchiveTo) } catch { $archivePathFull = $ArchiveTo }
+            $arch = New-AgentArchive -Candidates $sortedCandidates -ArchivePath $archivePathFull
+            $result.archive = $arch
+            if (-not $arch.verified) {
+                $archiveFailed = $true
+                $errors.Add('ARCHIVE_VERIFY_FAILED: ' + [string]$arch.error)
+                $exitCode = 2
+            }
+        }
+        if (-not $archiveFailed) {
+            foreach ($c in $sortedCandidates) {
+                $root = ''
+                if ($c.provider -eq 'claude' -and $null -ne $claudeInfo) { $root = [string]$claudeInfo.root }
+                if ($c.provider -eq 'codex' -and $null -ne $codexInfo) { $root = [string]$codexInfo.root }
+                $cpath = [string]$c.path
+                if (-not (Test-AgentPathWithin -Path $cpath -Root $root)) {
+                    $c.status = 'refused'
+                    $errors.Add('REFUSED: ' + $cpath)
+                    continue
+                }
+                if (-not (Test-Path -LiteralPath $cpath)) { $c.status = 'missing'; continue }
+                try {
+                    if ($c.kind -eq 'dir') { Remove-Item -LiteralPath $cpath -Recurse -Force -ErrorAction Stop }
+                    else { Remove-Item -LiteralPath $cpath -Force -ErrorAction Stop }
+                    $c.status = 'deleted'
+                    $result.deleted_count = [int]$result.deleted_count + 1
+                    $result.deleted_bytes += [long]$c.bytes
+                } catch {
+                    $c.status = 'error'
+                    $errors.Add($cpath + ': ' + $_.Exception.Message)
+                }
+            }
+            $result.applied = $true
+            $result.dry_run = $false
+            if (-not [string]::IsNullOrWhiteSpace($ArchiveTo)) { $result.note = 'APPLIED - verified archive created before deletion.' }
+            else { $result.note = 'APPLIED - candidate deletion completed.' }
+        }
+        $result.errors = $errors.ToArray()
+    }
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 9) }
+    else { Write-Output (Format-AgentSessionsText -Result $result) }
+    if ($exitCode -ne 0) { exit $exitCode }
 }
 
 # --- TempDryRun (safe Temp cleanup dry-run, never deletes) -----------------
@@ -2658,6 +3331,7 @@ function Invoke-StatusMode {
     $snap = Get-MemorySnapshot -TopN 5
     $analysis = Resolve-MemoryAlerts -Snap $snap
     $disks = @(Get-DiskSummary)
+    $highlights = Get-StorageHighlights
     $last = $null
     $sumFile = [System.IO.Path]::Combine($SnapshotDir, 'last-summary.json')
     if (Test-Path -LiteralPath $sumFile -PathType Leaf) {
@@ -2669,6 +3343,7 @@ function Invoke-StatusMode {
             memory = $snap
             analysis = $analysis
             disks = $disks
+            highlights = $highlights
             last_scan = $last
         }
         Write-Output ($payload | ConvertTo-Json -Depth 7)
@@ -2691,6 +3366,7 @@ function Invoke-StatusMode {
     foreach ($d in $disks) {
         $lines.Add(('Disk {0}: free {1:0.0} GB / {2:0.0} GB ({3:0.0}%)' -f $d.drive, [double]$d.free_gb, [double]$d.size_gb, [double]$d.free_percent))
     }
+    foreach ($hl in @(Format-StorageHighlightLines -Highlights $highlights)) { $lines.Add([string]$hl) }
     if ($null -ne $last) {
         $lines.Add(('Last scan: {0} · total {1} · reclaimable {2} ({3} findings)' -f $last.date, (Format-ByteSize ([long]$last.total_bytes)), (Format-ByteSize ([long]$last.reclaimable_bytes)), [int]$last.findings_count))
     } else {
@@ -2724,11 +3400,13 @@ function Invoke-ScanMode {
         }
     }
     $saved = Save-SweepSnapshot -Scan $scan
+    $highlights = Get-StorageHighlights
     if ($Json) {
         $summaryFindings = @($scan.Findings)
         $payload = [pscustomobject]@{
             snapshot_path = $saved
             delta = $delta
+            highlights = $highlights
             scan = [pscustomobject]@{
                 scanned_at = (Get-Date).ToString('o')
                 roots = @($scan.Roots)
@@ -2742,7 +3420,7 @@ function Invoke-ScanMode {
         Write-Output ($payload | ConvertTo-Json -Depth 8 -Compress)
         return
     }
-    Write-ScanReport -Scan $scan -Delta $delta -SnapshotFile $saved -TopN $Top
+    Write-ScanReport -Scan $scan -Delta $delta -SnapshotFile $saved -TopN $Top -Highlights $highlights
 }
 
 function Invoke-CleanMode {
@@ -2826,4 +3504,6 @@ switch ($Mode) {
     'Orphans'        { Invoke-Orphans }
     'ArchiveVerify'  { Invoke-ArchiveVerifyMode }
     'TempDryRun'     { Invoke-TempDryRun }
+    'AgentSessions'  { Invoke-AgentSessionsMode }
+    'ClaudeProjects' { $Providers = @('claude'); Invoke-AgentSessionsMode }
 }
