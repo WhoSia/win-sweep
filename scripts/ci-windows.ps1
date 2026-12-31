@@ -905,7 +905,7 @@ Invoke-Stage -Name 'Elevate arg builder (Q179: bound params kept, -Elevate strip
     Assert-Contains $a1 '-ExecutionPolicy Bypass'
     Assert-Contains $a1 '-Command "'
     Assert-Contains $a1 ("& '" + $sp + "'")
-    Assert-Contains $a1 '-Mode TempClean'
+    Assert-Contains $a1 "-Mode 'TempClean'"
     Assert-Contains $a1 '-IncludeSystemTemp'
     Assert-Contains $a1 '-Apply'
     Assert-Contains $a1 '-Json'
@@ -917,7 +917,7 @@ Invoke-Stage -Name 'Elevate arg builder (Q179: bound params kept, -Elevate strip
     $a2 = Build-ElevateArgumentList -BoundParameters $p2 -ScriptPath $sp -KeepOpen
     Write-Host ("args2: " + $a2)
     Assert-Contains $a2 '-NoExit'
-    Assert-Contains $a2 '-Mode WorkSweep'
+    Assert-Contains $a2 "-Mode 'WorkSweep'"
     Assert-Contains $a2 '-ProtectSourcePdf:$false'
     Assert-Contains $a2 ("-WorkRoot 'C:\My Work\Codex'")
     if ($a2 -match '-Elevate') { throw ('relaunch args must not contain -Elevate: ' + $a2) }
@@ -970,7 +970,7 @@ Invoke-Stage -Name 'Elevate non-admin simulation (Q179: script-scope $PSBoundPar
     $argsLine = Get-DryElevateArgsLine -Text $t
     Write-Host ("relaunch args: " + $argsLine)
     if ([string]::IsNullOrEmpty($argsLine)) { throw 'elevation dry-run printed no args line' }
-    Assert-Contains $argsLine '-Mode TempClean'
+    Assert-Contains $argsLine "-Mode 'TempClean'"
     Assert-Contains $argsLine '-IncludeSystemTemp'
     Assert-Contains $argsLine '-Apply'
     Assert-Contains $argsLine '-Json'
@@ -1011,7 +1011,7 @@ Invoke-Stage -Name 'Elevate relaunch round-trip (Q179: child binds -Mode TempCle
     $argsLine = Get-DryElevateArgsLine -Text $t
     if ([string]::IsNullOrEmpty($argsLine)) { throw 'elevation dry-run printed no args line' }
     Write-Host ("relaunch args: " + $argsLine)
-    Assert-Contains $argsLine '-Mode TempClean'
+    Assert-Contains $argsLine "-Mode 'TempClean'"
     Assert-Contains $argsLine ("-TempRoot '" + $fx + "'")
     $r = Invoke-ProcessStartInfo -Exe $psExe -Arguments $argsLine
     if ($r.ExitCode -ne 0) { throw ("relaunch child exited " + $r.ExitCode + ": " + $r.ErrorText) }
@@ -1233,7 +1233,7 @@ Invoke-Stage -Name 'Elevate relaunch round-trip (Q179: -ProtectSourcePdf:$false 
     $argsLine = Get-DryElevateArgsLine -Text $r0.Text
     Write-Host ("relaunch args: " + $argsLine)
     if ([string]::IsNullOrEmpty($argsLine)) { throw 'elevation dry-run printed no args line' }
-    Assert-Contains $argsLine '-Mode WorkSweep'
+    Assert-Contains $argsLine "-Mode 'WorkSweep'"
     Assert-Contains $argsLine '-ProtectSourcePdf:$false'
     Assert-Contains $argsLine ("-WorkRoot '" + $ws + "'")
     if ($argsLine -match '-Elevate') { throw ('-Elevate leaked into the relaunch args: ' + $argsLine) }
