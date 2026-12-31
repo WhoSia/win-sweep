@@ -939,13 +939,17 @@ Invoke-Stage -Name 'WorkSweep guards (1-day floor, outputs/system root refused, 
     $obj = $t | ConvertFrom-Json
     if ([double]$obj.min_age_days -ne 1) { throw ("expected min_age_days 1, got " + $obj.min_age_days) }
     if ($obj.min_age_clamped -ne $true) { throw 'min_age_clamped should be true' }
-    $t2 = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws, '-ProtectSourcePdf:$false', '-AuditDir', $auditDir, '-Json')
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $script = Join-Path $RepoDir 'win-sweep.ps1'
+    # -File cannot parse -Switch:$false - use -Command for the switch-colon form.
+    $offCmd = "& '" + $script.Replace("'", "''") + "' -Mode WorkSweep -WorkRoot '" + $ws.Replace("'", "''") + "' -ProtectSourcePdf:`$false -AuditDir '" + $auditDir.Replace("'", "''") + "' -Json"
+    $rOff = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $offCmd)
+    if ($rOff.ExitCode -ne 0) { throw ("ProtectSourcePdf:`$false run failed (" + $rOff.ExitCode + "): " + $rOff.Text) }
+    $t2 = $rOff.Text
     $obj2 = $t2 | ConvertFrom-Json
     $src = @($obj2.items | Where-Object { $_.name -eq 'source.pdf' })
     if ($src.Count -ne 1 -or [string]$src[0].class -ne 'CANDIDATE') { throw 'ProtectSourcePdf:$false should make source.pdf a candidate' }
     if ([int]$obj2.candidate_count -ne 8) { throw ("expected 8 candidates with ProtectSourcePdf off, got " + $obj2.candidate_count) }
-    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $script = Join-Path $RepoDir 'win-sweep.ps1'
     $outRoot = Join-Path $ws '2026-11-13\physics-paper\outputs'
     $r1 = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'WorkSweep', '-WorkRoot', $outRoot, '-Json')
     Write-Host $r1.Text
