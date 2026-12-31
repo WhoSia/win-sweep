@@ -29,6 +29,7 @@
     Orphans         : v0.2 orphan process report (stockfish* HIGH) - report only, never kills
     ArchiveVerify   : v0.2 retired-folder archive round-trip (SHA256.txt / ZIP member sha256 vs manifest / -DriveDir copy)
     TempDryRun      : v0.2 safe Temp cleanup dry-run (classify only; DiagOutputDir bypass files protected)
+    WorkSweep       : v0.5 agent/project work folder sweep (work\packages, render cache, test .exe; outputs/ never touched)
     AgentSessions   : v0.3 Claude (.claude\projects) + Codex (.codex) session cleanup - DRY-RUN default; -Apply to delete
     ClaudeProjects  : v0.3 alias for -Mode AgentSessions -Providers claude
 
@@ -66,6 +67,17 @@
     Administrator; without it the root is skipped with SKIPPED_REQUIRES_ADMIN and a hint
     to rerun with -Elevate. Every other Windows system path is refused (hard whitelist).
     SoftwareDistribution\Download is never touched (unsafe without stopping the service).
+
+.PARAMETER WorkRoot
+    v0.5 WorkSweep root (default C:\Users\kimwo\Documents\Codex). Every `work` folder under it is scanned
+    for work\packages, old test *.exe and old render cache files. outputs/output lives nowhere near a candidate.
+
+.PARAMETER WorkMinAgeDays
+    v0.5 WorkSweep age guard in days (default 7, clamped to a 1-day floor).
+
+.PARAMETER ProtectSourcePdf
+    v0.5 WorkSweep source-name guard, ON by default: source.pdf / original.* / input* / raw* render files
+    are never candidates. Disable with -ProtectSourcePdf:$false.
 
 .PARAMETER MinAgeHours
     Do not touch candidates modified more recently than this many hours. Default 24.
@@ -140,7 +152,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'TempClean', 'Hygiene', 'RepoAudit', 'AgentSessions', 'ClaudeProjects')]
+    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'TempClean', 'Hygiene', 'RepoAudit', 'AgentSessions', 'ClaudeProjects', 'WorkSweep')]
     [string]$Mode = 'Status',
 
     [string[]]$Roots = @($env:USERPROFILE),
@@ -206,7 +218,10 @@ param(
     [string]$DocumentsRoot = '',
     [string[]]$ProtectedRepo = @('K-PoF RnE'),
     [double]$BraveMaxGB = 5.0,
-    [double]$VSHygieneGiB = 2.0
+    [double]$VSHygieneGiB = 2.0,
+    [string]$WorkRoot = 'C:\Users\kimwo\Documents\Codex',
+    [int]$WorkMinAgeDays = 7,
+    [switch]$ProtectSourcePdf = $true
 )
 
 Set-StrictMode -Version Latest
@@ -3140,6 +3155,369 @@ function Invoke-TempClean {
     Write-Output ($lines -join "`n")
 }
 
+# --- v0.5 WorkSweep (agent/project work folders: packages, render cache, test .exe) ---
+#     outputs/ and .git-repo source are NEVER touched; IN_USE_SKIPPED default ON.
+
+$script:WorkRenderExts = @('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff', '.pdf', '.svg')
+$script:WorkOutputSegments = @('outputs', 'output')
+$script:WorkWalkPrune = @('outputs', 'output', '.git', 'node_modules', '.venv', 'venv', 'target', '__pycache__')
+$script:WorkDateDirPattern = '^\d{4}-\d{2}-\d{2}$'
+$script:WorkSourcePattern = '(?i)(^|[-_. ])(source|original|input|raw|orig)([-_. ]|$)'
+$script:WorkHardSystemSegments = @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information')
+
+function Get-WorkPathSegmentsLower {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return @() }
+    return @($Path.Replace('\', '/').ToLowerInvariant().Split('/') | Where-Object { $_ -ne '' })
+}
+
+function Test-WorkPathHasOutputs {
+    param([string]$Path)
+    foreach ($seg in (Get-WorkPathSegmentsLower -Path $Path)) {
+        if ($script:WorkOutputSegments -contains $seg) { return $true }
+    }
+    return $false
+}
+
+function Test-WorkSourceName {
+    param([string]$Name)
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension([string]$Name)
+    return ($stem -match $script:WorkSourcePattern)
+}
+
+function Test-WorkGitAncestor {
+    # True when StartDir or any parent up to Root holds a .git entry (source tree protected).
+    param([string]$StartDir, [string]$Root)
+    $cur = $StartDir
+    try { $cur = [System.IO.Path]::GetFullPath($StartDir).TrimEnd('\') } catch { return $true }
+    $stop = $Root
+    try { $stop = [System.IO.Path]::GetFullPath($Root).TrimEnd('\') } catch { return $true }
+    while ($true) {
+        if (Test-Path -LiteralPath (Join-Path $cur '.git')) { return $true }
+        if ($cur.Equals($stop, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $parent = [System.IO.Path]::GetDirectoryName($cur)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $cur) { return $false }
+        $cur = $parent
+    }
+}
+
+function Measure-WorkDir {
+    param([string]$Path)
+    $total = [long]0
+    $files = 0
+    $newest = 0L
+    $hasHold = $false
+    $err = ''
+    try { $newest = [System.IO.DirectoryInfo]::new($Path).LastWriteTimeUtc.Ticks } catch { }
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $subs = @()
+        try { $subs = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) }
+        catch { $err = 'ENUMERATION_FAILED: ' + $cur; break }
+        foreach ($s in $subs) {
+            if (Test-IsReparse -Entry $s) { continue }
+            if ($s -is [System.IO.DirectoryInfo]) { $stack.Push($s.FullName); continue }
+            $len = [long]0
+            $tk = [long]0
+            try { $len = [long]$s.Length; $tk = $s.LastWriteTimeUtc.Ticks } catch { $err = 'ENUMERATION_FAILED: ' + $s.FullName; break }
+            $total += $len
+            $files++
+            if ($tk -gt $newest) { $newest = $tk }
+            if ($script:HoldNames -contains $s.Name.ToLowerInvariant()) { $hasHold = $true }
+        }
+        if ($err) { break }
+    }
+    return [pscustomobject]@{ bytes = [long]$total; files = [int]$files; newest_ticks = [long]$newest; has_hold = [bool]$hasHold; error = [string]$err }
+}
+
+function Get-WorkFileCount {
+    # Count files under a folder; any unreadable folder counts as non-empty.
+    param([string]$Path)
+    $count = 0
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $subs = @()
+        try { $subs = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) }
+        catch { return 1 }
+        foreach ($e in $subs) {
+            if (Test-IsReparse -Entry $e) { continue }
+            if ($e -is [System.IO.DirectoryInfo]) { $stack.Push($e.FullName); continue }
+            $count++
+        }
+    }
+    return $count
+}
+
+function Invoke-WorkSweep {
+    # WH11: one locked file must never abort the sweep - keep ErrorActionPreference Continue
+    # in this function, catch per item, and check $LASTEXITCODE for native calls.
+    $ErrorActionPreference = 'Continue'
+    $requestedAge = [double]$WorkMinAgeDays
+    $minAgeD = $requestedAge
+    $clamped = $false
+    if ($minAgeD -lt 1.0) { $minAgeD = 1.0; $clamped = $true }
+    $permanentEff = $false
+    if ($Permanent) {
+        if (-not ($Apply -and $Force)) { throw 'Permanent delete requires both -Apply and -Force. The default is a Recycle Bin move.' }
+        if (-not $WhatIfPreference) {
+            $answer = Read-Host 'Type DELETE to confirm permanent WorkSweep deletion'
+            if ($answer -cne 'DELETE') { throw 'Permanent delete cancelled.' }
+        }
+        $permanentEff = $true
+    }
+    $isDry = $true
+    if ($Apply -and (-not $WhatIfPreference)) { $isDry = $false }
+
+    $rootFull = $WorkRoot
+    if ([string]::IsNullOrWhiteSpace($rootFull)) { $rootFull = 'C:\Users\kimwo\Documents\Codex' }
+    try { $rootFull = [System.IO.Path]::GetFullPath($rootFull).TrimEnd('\') } catch { }
+    if (-not (Test-Path -LiteralPath $rootFull -PathType Container)) { throw ('work root not found: ' + $rootFull) }
+    if (Test-WorkPathHasOutputs -Path $rootFull) { throw ('refusing WorkSweep root inside outputs: ' + $rootFull) }
+    foreach ($seg in (Get-WorkPathSegmentsLower -Path $rootFull)) {
+        if ($script:WorkHardSystemSegments -contains $seg) { throw ('refusing protected system path: ' + $rootFull) }
+    }
+    $protectSrc = [bool]$ProtectSourcePdf
+    $nowUtc = [DateTime]::UtcNow
+    $nowTicks = $nowUtc.Ticks
+    $minAgeTicks = [long]($minAgeD * 864000000000.0)
+
+    $workDirs = [System.Collections.Generic.List[string]]::new()
+    $gitProtected = [System.Collections.Generic.List[string]]::new()
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($rootFull)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $entries = @()
+        try { $entries = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) } catch { continue }
+        foreach ($e in $entries) {
+            if (Test-IsReparse -Entry $e) { continue }
+            if (-not ($e -is [System.IO.DirectoryInfo])) { continue }
+            $nl = $e.Name.ToLowerInvariant()
+            if ($nl -eq 'work') {
+                if (Test-WorkGitAncestor -StartDir $cur -Root $rootFull) { $gitProtected.Add($e.FullName) }
+                else { $workDirs.Add($e.FullName) }
+                continue
+            }
+            if ($script:WorkWalkPrune -contains $nl) { continue }
+            $stack.Push($e.FullName)
+        }
+    }
+    $workDirsSorted = @($workDirs.ToArray() | Sort-Object)
+
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($wd in $workDirsSorted) {
+        # 1) work\packages folder candidate
+        $wdEntries = @()
+        try { $wdEntries = @([System.IO.DirectoryInfo]::new($wd).GetFileSystemInfos()) } catch { $wdEntries = @() }
+        foreach ($e in $wdEntries) {
+            if (Test-IsReparse -Entry $e) { continue }
+            if (-not ($e -is [System.IO.DirectoryInfo])) { continue }
+            if ($e.Name.ToLowerInvariant() -ne 'packages') { continue }
+            $m = Measure-WorkDir -Path $e.FullName
+            $detail = ''
+            $cls = 'CANDIDATE'
+            if ($m.has_hold) { $cls = 'PROTECTED_HOLD' }
+            else {
+                $detail = Get-TempEntryInUseDetail -Path $e.FullName -IsDir $true
+                if ([string]::IsNullOrEmpty($detail) -and -not [string]::IsNullOrEmpty([string]$m.error)) { $detail = [string]$m.error }
+                if (-not [string]::IsNullOrEmpty($detail)) { $cls = 'IN_USE_SKIPPED' }
+                elseif ($m.newest_ticks -gt 0 -and (($nowTicks - $m.newest_ticks) -lt $minAgeTicks)) { $cls = 'RECENT' }
+                else { $cls = 'CANDIDATE' }
+            }
+            $ageDays = 9999.0
+            if ($m.newest_ticks -gt 0) { $ageDays = [math]::Round([math]::Max(0.0, ($nowTicks - [long]$m.newest_ticks) / 864000000000.0), 2) }
+            $reason = ''
+            if ($cls -eq 'IN_USE_SKIPPED') { $reason = 'PROTECTED_IN_USE' }
+            $rel = $e.FullName
+            if ($e.FullName.Length -gt $rootFull.Length) { $rel = $e.FullName.Substring($rootFull.Length).TrimStart('\') }
+            $items.Add([pscustomobject]@{
+                name = $e.Name; path = $e.FullName; rel = $rel
+                kind = 'dir'; target = 'PACKAGES'; bytes = [long]$m.bytes; files = [int]$m.files
+                age_days = [double]$ageDays; class = $cls; reason = $reason; in_use_detail = [string]$detail
+                work_dir = $wd; root = $rootFull; status = 'planned'
+            })
+            break
+        }
+        # 2) individual files under this work tree (packages/outputs/.git skipped)
+        $fstack = [System.Collections.Generic.Stack[string]]::new()
+        $fstack.Push($wd)
+        while ($fstack.Count -gt 0) {
+            $cur = $fstack.Pop()
+            $fentries = @()
+            try { $fentries = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) } catch { continue }
+            foreach ($e in $fentries) {
+                if (Test-IsReparse -Entry $e) { continue }
+                if ($e -is [System.IO.DirectoryInfo]) {
+                    $nl = $e.Name.ToLowerInvariant()
+                    if ($nl -eq 'outputs' -or $nl -eq 'output' -or $nl -eq '.git') { continue }
+                    if ($cur.Equals($wd, [System.StringComparison]::OrdinalIgnoreCase) -and $nl -eq 'packages') { continue }
+                    $fstack.Push($e.FullName)
+                    continue
+                }
+                $nl = $e.Name.ToLowerInvariant()
+                $target = ''
+                if ($nl.EndsWith('.exe')) { $target = 'TEST_EXE' }
+                elseif ($script:WorkRenderExts -contains [System.IO.Path]::GetExtension($nl)) { $target = 'RENDER_CACHE' }
+                else { continue }
+                $len = [long]0
+                $tk = [long]0
+                try { $len = [long]$e.Length; $tk = $e.LastWriteTimeUtc.Ticks } catch { continue }
+                $ageDays = 9999.0
+                if ($tk -gt 0) { $ageDays = [math]::Round([math]::Max(0.0, ($nowTicks - $tk) / 864000000000.0), 2) }
+                $cls = 'CANDIDATE'
+                $reason = ''
+                $detail = ''
+                if ($target -eq 'RENDER_CACHE' -and $protectSrc -and (Test-WorkSourceName -Name $e.Name)) {
+                    $cls = 'PROTECTED_SOURCE'
+                    $reason = 'PROTECTED_SOURCE_PDF'
+                } else {
+                    $detail = Get-TempEntryInUseDetail -Path $e.FullName -IsDir $false
+                    if (-not [string]::IsNullOrEmpty($detail)) { $cls = 'IN_USE_SKIPPED'; $reason = 'PROTECTED_IN_USE' }
+                    elseif ($tk -gt 0 -and (($nowTicks - $tk) -lt $minAgeTicks)) { $cls = 'RECENT' }
+                    else { $cls = 'CANDIDATE' }
+                }
+                $rel = $e.FullName
+                if ($e.FullName.Length -gt $rootFull.Length) { $rel = $e.FullName.Substring($rootFull.Length).TrimStart('\') }
+                $items.Add([pscustomobject]@{
+                    name = $e.Name; path = $e.FullName; rel = $rel
+                    kind = 'file'; target = $target; bytes = [long]$len; files = 1
+                    age_days = [double]$ageDays; class = $cls; reason = $reason; in_use_detail = [string]$detail
+                    work_dir = $wd; root = $rootFull; status = 'planned'
+                })
+            }
+        }
+    }
+
+    # Report-only: empty date folders (YYYY-MM-DD) - never deleted
+    $emptyDateDirs = [System.Collections.Generic.List[string]]::new()
+    $topEntries = @()
+    try { $topEntries = @([System.IO.DirectoryInfo]::new($rootFull).GetFileSystemInfos()) } catch { $topEntries = @() }
+    foreach ($e in $topEntries) {
+        if (Test-IsReparse -Entry $e) { continue }
+        if (-not ($e -is [System.IO.DirectoryInfo])) { continue }
+        if ($e.Name -notmatch $script:WorkDateDirPattern) { continue }
+        if ((Get-WorkFileCount -Path $e.FullName) -eq 0) { $emptyDateDirs.Add($e.FullName) }
+    }
+    $emptySorted = @($emptyDateDirs.ToArray() | Sort-Object)
+    $gitSorted = @($gitProtected.ToArray() | Sort-Object)
+
+    $prio = @{ 'PACKAGES' = 0; 'TEST_EXE' = 1; 'RENDER_CACHE' = 2 }
+    $candList = [System.Collections.Generic.List[object]]::new()
+    $otherList = [System.Collections.Generic.List[object]]::new()
+    foreach ($it in $items) {
+        if ($it.class -eq 'CANDIDATE') { $candList.Add($it) } else { $otherList.Add($it) }
+    }
+    $candArr = @($candList.ToArray() | Sort-Object @{ Expression = { $prio[[string]$_.target] }; Ascending = $true }, @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.path }; Ascending = $true })
+    $otherArr = @($otherList.ToArray() | Sort-Object @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.path }; Ascending = $true })
+    $targetRows = [System.Collections.Generic.List[object]]::new()
+    foreach ($tn in @('PACKAGES', 'TEST_EXE', 'RENDER_CACHE')) {
+        $cnt = 0
+        $b = [long]0
+        foreach ($c in $candArr) { if ([string]$c.target -eq $tn) { $cnt++; $b += [long]$c.bytes } }
+        if ($cnt -gt 0) { $targetRows.Add([pscustomobject]@{ target = $tn; count = $cnt; bytes = $b }) }
+    }
+    $candBytes = [long]0
+    foreach ($c in $candArr) { $candBytes += [long]$c.bytes }
+    $protCount = 0
+    $inUseCount = 0
+    foreach ($o in $otherArr) {
+        if (([string]$o.class).StartsWith('PROTECTED') -or ([string]$o.class) -eq 'IN_USE_SKIPPED') { $protCount++ }
+        if ([string]$o.class -eq 'IN_USE_SKIPPED') { $inUseCount++ }
+    }
+    $noteTxt = 'DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).'
+    $result = [pscustomobject]@{
+        mode = 'WorkSweep'; work_root = $rootFull
+        min_age_days = [double]$minAgeD; min_age_requested = [double]$requestedAge; min_age_clamped = [bool]$clamped
+        protect_source_pdf = [bool]$protectSrc
+        scanned_at = $nowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        dry_run = [bool]$isDry; applied = $false; permanent = [bool]$permanentEff
+        items = @($candArr + $otherArr); candidates = $candArr; targets = $targetRows.ToArray()
+        candidate_count = $candArr.Count; candidate_bytes = $candBytes
+        protected_count = $protCount; in_use_count = $inUseCount
+        git_protected = @($gitSorted); empty_date_folders = @($emptySorted)
+        deleted_count = 0; deleted_bytes = [long]0; locked_count = 0; failed_count = 0
+        errors = @(); note = $noteTxt
+    }
+    if (-not $isDry) {
+        $errs = [System.Collections.Generic.List[string]]::new()
+        foreach ($c in $candArr) {
+            $cpath = [string]$c.path
+            if ((-not (Test-TempPathWithin -Path $cpath -Root $rootFull)) -or (Test-WorkPathHasOutputs -Path $cpath)) {
+                $c.status = 'refused'
+                $errs.Add('REFUSED: ' + $cpath)
+                Write-AuditEntry -Action 'worksweep' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status 'refused' -Reason 'OUTSIDE_WORK_ROOT_OR_OUTPUTS'
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $cpath)) { $c.status = 'missing'; continue }
+            $reprobe = Get-TempEntryInUseDetail -Path $cpath -IsDir ([string]$c.kind -eq 'dir')
+            if (-not [string]::IsNullOrEmpty($reprobe)) {
+                $c.status = 'in_use_skipped'
+                $c.reason = 'PROTECTED_IN_USE'
+                $c.in_use_detail = $reprobe
+                $result.in_use_count = [int]$result.in_use_count + 1
+                Write-AuditEntry -Action 'worksweep' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status 'in_use_skipped' -Reason ('PROTECTED_IN_USE: ' + $reprobe)
+                continue
+            }
+            try {
+                if ($permanentEff) {
+                    Remove-Item -LiteralPath $cpath -Recurse -Force -ErrorAction Stop
+                    $c.status = 'deleted_permanent'
+                } else {
+                    [void](Send-ToRecycleBin -Path $cpath)
+                    $c.status = 'recycled'
+                }
+                $result.deleted_count = [int]$result.deleted_count + 1
+                $result.deleted_bytes = [long]$result.deleted_bytes + [long]$c.bytes
+                Write-AuditEntry -Action 'worksweep' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status ([string]$c.status) -Reason 'WORK_SWEEP'
+            } catch {
+                $msg = $_.Exception.Message
+                $statusVal = 'failed'
+                if ($msg -match '(?i)(being used|in use|locked|denied|사용 중|액세스)') { $statusVal = 'locked' }
+                $c.status = $statusVal
+                $c | Add-Member -NotePropertyName reason -NotePropertyValue $msg -Force
+                if ($statusVal -eq 'locked') { $result.locked_count = [int]$result.locked_count + 1 } else { $result.failed_count = [int]$result.failed_count + 1 }
+                $errs.Add($cpath + ': ' + $msg)
+                Write-AuditEntry -Action 'worksweep' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status $statusVal -Reason $msg
+            }
+        }
+        $result.applied = $true
+        $result.dry_run = $false
+        if ($permanentEff) { $result.note = 'APPLIED - permanent delete of safe candidates.' }
+        else { $result.note = 'APPLIED - recycled safe candidates.' }
+        $result.errors = $errs.ToArray()
+    } else {
+        foreach ($c in $candArr) {
+            Write-AuditEntry -Action 'worksweep' -Path ([string]$c.path) -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status 'planned' -Reason 'DRY_RUN'
+        }
+    }
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 8); return }
+    $label = 'DRY-RUN'
+    if (-not $isDry) { $label = 'APPLY' }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add(('=== win-sweep WorkSweep ({0}) === root {1} · min age {2:0.##}d · entries {3} · candidates {4} ({5}) · protected {6} · in-use {7}' -f $label, $result.work_root, [double]$result.min_age_days, @($result.items).Count, $result.candidate_count, (Format-ByteSize ([long]$result.candidate_bytes)), $result.protected_count, [int]$result.in_use_count))
+    if ($clamped) { $lines.Add(('note: -WorkMinAgeDays clamped to {0:0.##}d (requested {1:0.##}d; floor 1d).' -f [double]$minAgeD, [double]$requestedAge)) }
+    if ($isDry) { $lines.Add('DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).') }
+    $psText = 'OFF'
+    if ($protectSrc) { $psText = 'ON' }
+    $lines.Add(('ProtectSourcePdf: {0} (source/original/input/raw names are never candidates)' -f $psText))
+    foreach ($it in @($result.items)) {
+        $extra = ''
+        if ([string]$it.class -eq 'IN_USE_SKIPPED' -and [string]$it.in_use_detail) { $extra += (' · PROTECTED_IN_USE: ' + [string]$it.in_use_detail) }
+        $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}d · target {4}{5}' -f [string]$it.class, [string]$it.rel, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_days, [string]$it.target, $extra))
+    }
+    if (@($result.items).Count -eq 0) { $lines.Add('  (no WorkSweep targets found)') }
+    foreach ($gp in @($result.git_protected)) { $lines.Add(('  [REPORT_ONLY: PROTECTED_GIT_REPO] {0} - work folder under a .git root is never touched' -f [string]$gp)) }
+    foreach ($ed in @($result.empty_date_folders)) { $lines.Add(('  [REPORT_ONLY: EMPTY_DATE_DIR] {0} - empty date folder (nothing deleted)' -f [string]$ed)) }
+    if (-not $isDry) { $lines.Add(('APPLIED - recycled {0} · {1} · locked {2} · failed {3}' -f [int]$result.deleted_count, (Format-ByteSize ([long]$result.deleted_bytes)), [int]$result.locked_count, [int]$result.failed_count)) }
+    foreach ($e in @($result.errors)) { $lines.Add('  ! ' + [string]$e) }
+    $lines.Add('Audit log: ' + $AuditDir)
+    Write-Output ($lines -join "`n")
+}
+
 # --- v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp) ---
 
 function Get-HygieneSpotify {
@@ -4304,6 +4682,7 @@ switch ($Mode) {
     'ArchiveVerify'  { Invoke-ArchiveVerifyMode }
     'TempDryRun'     { Invoke-TempDryRun }
     'TempClean'      { Invoke-TempClean }
+    'WorkSweep'      { Invoke-WorkSweep }
     'Hygiene'        { Invoke-Hygiene }
     'RepoAudit'      { Invoke-RepoAudit }
     'AgentSessions'  { Invoke-AgentSessionsMode }
