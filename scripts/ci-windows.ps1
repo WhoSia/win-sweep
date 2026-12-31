@@ -943,7 +943,7 @@ Invoke-Stage -Name 'WorkSweep guards (1-day floor, outputs/system root refused, 
     $obj2 = $t2 | ConvertFrom-Json
     $src = @($obj2.items | Where-Object { $_.name -eq 'source.pdf' })
     if ($src.Count -ne 1 -or [string]$src[0].class -ne 'CANDIDATE') { throw 'ProtectSourcePdf:$false should make source.pdf a candidate' }
-    if ([int]$obj2.candidate_count -ne 6) { throw ("expected 6 candidates with ProtectSourcePdf off, got " + $obj2.candidate_count) }
+    if ([int]$obj2.candidate_count -ne 8) { throw ("expected 8 candidates with ProtectSourcePdf off, got " + $obj2.candidate_count) }
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $script = Join-Path $RepoDir 'win-sweep.ps1'
     $outRoot = Join-Path $ws '2026-11-13\physics-paper\outputs'
