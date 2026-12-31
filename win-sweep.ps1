@@ -227,6 +227,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Q179: snapshot the script-level bound parameters before any function runs. Inside a
+# function $PSBoundParameters is that function's own binding (empty for Start-ElevatedSelf),
+# so reading it there silently dropped -Mode/-IncludeSystemTemp/-Apply from the -Elevate
+# UAC relaunch. Start-ElevatedSelf hands this snapshot to Build-ElevateArgumentList.
+$script:ScriptBoundParameters = $PSBoundParameters
+
 # ---------------------------------------------------------------------------
 # 0. Constants (same rules as cleaner_core.py)
 # ---------------------------------------------------------------------------
@@ -2851,6 +2857,26 @@ function Resolve-TempCleanRoots {
     return [pscustomobject]@{ roots = @($roots.ToArray()); skipped_requires_admin = @($skipped.ToArray()) }
 }
 
+function Format-TempRootsLabel {
+    # Header label for TempClean/TempDryRun: "root <path>" for one root and
+    # "roots <a>, <b>" when -IncludeSystemTemp adds the Windows Temp root.
+    param([string[]]$Roots = @(), [string]$Primary = '')
+    $list = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in @($Roots)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$r)) { $list.Add([string]$r) }
+    }
+    if ($list.Count -gt 1) { return ('roots ' + ($list.ToArray() -join ', ')) }
+    if ($list.Count -eq 1) { return ('root ' + [string]$list[0]) }
+    return ('root ' + [string]$Primary)
+}
+
+function Get-TempSysTag {
+    # Item suffix for entries that came from the Windows Temp root (-IncludeSystemTemp).
+    param([string]$Root)
+    if (Test-IsSystemTempRoot -Path $Root) { return ' · [SYS]' }
+    return ''
+}
+
 function ConvertTo-ProcessArgument {
     # Quote one argument for a Windows command line (CommandLineToArgvW rules).
     param([AllowEmptyString()][string]$Value)
@@ -2861,35 +2887,114 @@ function ConvertTo-ProcessArgument {
     return ('"' + $escaped + '"')
 }
 
+function Build-ElevateArgumentList {
+    # Q179: pure helper for the -Elevate UAC relaunch. It takes the *script-level* bound
+    # parameters explicitly: inside a function $PSBoundParameters is the function's own
+    # (empty) binding, so the old loop dropped -Mode/-IncludeSystemTemp/-Apply and the
+    # elevated child opened default -Mode Status.
+    # Returns the powershell.exe argument tail (after the executable path). The child is
+    # started with -Command "& '<script>' ..." so switch values such as
+    # -ProtectSourcePdf:$false survive (powershell -File cannot parse -Switch:$false).
+    # -Elevate is stripped so the elevated child never relaunches (no loop).
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.IDictionary]$BoundParameters,
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [switch]$KeepOpen
+    )
+    $keys = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in $BoundParameters.Keys) {
+        $name = [string]$k
+        if ($name -eq 'Elevate') { continue }
+        if (-not $keys.Contains($name)) { $keys.Add($name) }
+    }
+    $ordered = [System.Collections.Generic.List[string]]::new()
+    if ($keys.Contains('Mode')) { $ordered.Add('Mode') }
+    foreach ($k in @($keys.ToArray() | Sort-Object)) {
+        if ($k -ne 'Mode') { $ordered.Add([string]$k) }
+    }
+    $exprParts = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in $ordered) {
+        $v = $BoundParameters[$key]
+        if ($v -is [System.Management.Automation.SwitchParameter]) {
+            if ($v.IsPresent) { $exprParts.Add('-' + $key) }
+            else { $exprParts.Add('-' + $key + ':$false') }
+            continue
+        }
+        if ($null -eq $v) { continue }
+        if ($v -is [string]) {
+            $sv = [string]$v
+            $exprParts.Add('-' + $key)
+            if ($sv.Length -eq 0) { $exprParts.Add("''") } else { $exprParts.Add((ConvertTo-PsLiteral -Value $sv)) }
+            continue
+        }
+        if ($v -is [System.Collections.IEnumerable]) {
+            $vals = [System.Collections.Generic.List[string]]::new()
+            foreach ($x in $v) {
+                $sx = [string]$x
+                if ($sx.Length -eq 0) { $vals.Add("''") } else { $vals.Add((ConvertTo-PsLiteral -Value $sx)) }
+            }
+            if ($vals.Count -eq 0) { continue }
+            $exprParts.Add('-' + $key); $exprParts.Add(($vals.ToArray() -join ','))
+            continue
+        }
+        $text = [System.Convert]::ToString($v, [System.Globalization.CultureInfo]::InvariantCulture)
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        $exprParts.Add('-' + $key); $exprParts.Add($text)
+    }
+    $expr = '& ' + (ConvertTo-PsLiteral -Value $ScriptPath)
+    foreach ($p in $exprParts.ToArray()) { $expr += (' ' + $p) }
+    $hostArgs = '-NoProfile -ExecutionPolicy Bypass'
+    if ($KeepOpen) { $hostArgs += ' -NoExit' }
+    return ($hostArgs + ' -Command ' + (ConvertTo-ProcessArgument -Value $expr))
+}
+
+function Resolve-ElevateWorkingDirectory {
+    # Start-Process -Verb RunAs (ShellExecute) otherwise starts the elevated child in
+    # C:\Windows\System32, where relative paths in the original arguments would resolve
+    # wrongly. Keep the caller's current directory; fall back to the script folder when
+    # the current location is missing or a network drive the elevated token cannot see.
+    param([Parameter(Mandatory = $true)][string]$ScriptPath)
+    $fallback = ''
+    try { $fallback = Split-Path -Parent $ScriptPath } catch { $fallback = '' }
+    $cwd = ''
+    try {
+        $loc = Get-Location
+        if ($null -ne $loc -and $loc.Provider.Name -eq 'FileSystem') { $cwd = [string]$loc.ProviderPath }
+    } catch { $cwd = '' }
+    if ([string]::IsNullOrWhiteSpace($cwd)) { return $fallback }
+    try {
+        if (-not [System.IO.Directory]::Exists($cwd)) { return $fallback }
+        $root = [System.IO.Path]::GetPathRoot($cwd)
+        if ([string]::IsNullOrWhiteSpace($root) -or $root.StartsWith('\\')) { return $fallback }
+        $di = [System.IO.DriveInfo]::new($root)
+        if ($di.DriveType -eq [System.IO.DriveType]::Network) { return $fallback }
+    } catch { return $fallback }
+    return $cwd
+}
+
 function Start-ElevatedSelf {
     # Opt-in UAC relaunch (-Elevate only). -Elevate is stripped so the elevated
     # child never loops; -NoExit keeps an interactive window open to read results.
+    # Q179: the *script-level* bound-parameter snapshot is passed explicitly.
     $exe = Join-Path $PSHOME 'powershell.exe'
     if ($PSVersionTable.PSEdition -eq 'Core') { $exe = Join-Path $PSHOME 'pwsh.exe' }
     if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe' }
     $keepOpen = (-not $Quiet.IsPresent) -and (-not $Json.IsPresent)
-    $parts = [System.Collections.Generic.List[string]]::new()
-    $parts.Add('-NoProfile'); $parts.Add('-ExecutionPolicy'); $parts.Add('Bypass')
-    if ($keepOpen) { $parts.Add('-NoExit') }
-    $parts.Add('-File'); $parts.Add((ConvertTo-ProcessArgument -Value $PSCommandPath))
-    foreach ($kv in $PSBoundParameters.GetEnumerator()) {
-        if ($kv.Key -eq 'Elevate') { continue }
-        $v = $kv.Value
-        if ($v -is [System.Management.Automation.SwitchParameter]) {
-            if ($v.IsPresent) { $parts.Add('-' + $kv.Key) }
-            elseif ($kv.Key -eq 'ProtectSourcePdf') { $parts.Add('-ProtectSourcePdf:$false') }
-            continue
-        }
-        if ($v -is [string]) { $parts.Add('-' + $kv.Key); $parts.Add((ConvertTo-ProcessArgument -Value $v)); continue }
-        if ($v -is [System.Collections.IEnumerable]) {
-            $joined = (@($v | ForEach-Object { [string]$_ }) -join ',')
-            $parts.Add('-' + $kv.Key); $parts.Add((ConvertTo-ProcessArgument -Value $joined)); continue
-        }
-        $parts.Add('-' + $kv.Key); $parts.Add((ConvertTo-ProcessArgument -Value ([string]$v)))
+    $argStr = Build-ElevateArgumentList -BoundParameters $script:ScriptBoundParameters -ScriptPath $PSCommandPath -KeepOpen:$keepOpen
+    $workDir = Resolve-ElevateWorkingDirectory -ScriptPath $PSCommandPath
+    if ($env:WINSWEEP_ELEVATE_DRY -eq '1') {
+        # CI test seam (same style as WINSWEEP_SIMULATE_NONADMIN): build and print the
+        # relaunch arguments without showing a UAC prompt or starting a process.
+        Write-Output 'ELEVATION_DRY_RUN: no UAC relaunch (WINSWEEP_ELEVATE_DRY=1).'
+        Write-Output ('  Audit log: ' + $AuditDir)
+        Write-Output ('  workdir: ' + $workDir)
+        Write-Output ('  args: ' + $argStr)
+        return
     }
-    $argStr = ($parts.ToArray() -join ' ')
     try {
-        Start-Process -FilePath $exe -Verb RunAs -ArgumentList $argStr | Out-Null
+        $sp = @{ FilePath = $exe; Verb = 'RunAs'; ArgumentList = $argStr }
+        if (-not [string]::IsNullOrWhiteSpace($workDir)) { $sp['WorkingDirectory'] = $workDir }
+        Start-Process @sp | Out-Null
     } catch {
         Write-Output ('ELEVATION_FAILED: ' + $_.Exception.Message)
         exit 1
@@ -2944,7 +3049,8 @@ function Invoke-TempDryRun {
     }
     if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 6); return }
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add(('=== win-sweep TempDryRun === root {0} · entries {1} · candidates {2} ({3}) · protected {4} · in-use {5}' -f $result.temp_root, $ordered.Count, $candidates.Count, (Format-ByteSize $candBytes), $protCount, $inUseCount))
+    $rootsLabel = Format-TempRootsLabel -Roots @($result.roots) -Primary $rootFull
+    $lines.Add(('=== win-sweep TempDryRun === {0} · entries {1} · candidates {2} ({3}) · protected {4} · in-use {5}' -f $rootsLabel, $ordered.Count, $candidates.Count, (Format-ByteSize $candBytes), $protCount, $inUseCount))
     $lines.Add('DRY-RUN - nothing will be deleted. Classify only; delete manually after review.')
     if (-not $isAdmin) { $lines.Add('note: not running as Administrator - the Windows Temp root needs -Elevate (opt-in UAC) or an Administrator PowerShell.') }
     foreach ($sk in @($result.skipped_requires_admin)) {
@@ -2954,7 +3060,8 @@ function Invoke-TempDryRun {
         $extra = ''
         if ($it.vs_installer_extract) { $extra = ' (VS installer extraction folder)' }
         if ([string]$it.class -eq 'IN_USE_SKIPPED' -and [string]$it.in_use_detail) { $extra += (' · PROTECTED_IN_USE: ' + [string]$it.in_use_detail) }
-        $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}h · files {4}{5}' -f $it.class, $it.name, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_hours, [int]$it.files, $extra))
+        $sysTag = Get-TempSysTag -Root ([string]$it.root)
+        $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}h · files {4}{5}{6}' -f $it.class, $it.name, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_hours, [int]$it.files, $extra, $sysTag))
     }
     if ($ordered.Count -eq 0) { $lines.Add('  (temp root is empty or missing)') }
     Write-Output ($lines -join "`n")
@@ -3133,7 +3240,8 @@ function Invoke-TempClean {
     $label = 'DRY-RUN'
     if (-not $isDry) { $label = 'APPLY' }
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add(('=== win-sweep TempClean ({0}) === root {1} · min age {2:0.##}h · entries {3} · candidates {4} ({5}) · protected {6} · in-use {7}' -f $label, $result.temp_root, [double]$result.min_age_hours, @($result.items).Count, $result.candidate_count, (Format-ByteSize ([long]$result.candidate_bytes)), $result.protected_count, [int]$result.in_use_count))
+    $rootsLabel = Format-TempRootsLabel -Roots @($result.roots) -Primary $rootFull
+    $lines.Add(('=== win-sweep TempClean ({0}) === {1} · min age {2:0.##}h · entries {3} · candidates {4} ({5}) · protected {6} · in-use {7}' -f $label, $rootsLabel, [double]$result.min_age_hours, @($result.items).Count, $result.candidate_count, (Format-ByteSize ([long]$result.candidate_bytes)), $result.protected_count, [int]$result.in_use_count))
     if ($clamped) { $lines.Add(('note: -TempMinAgeHours clamped to {0:0.##}h (requested {1:0.##}h; floor 1h).' -f [double]$minAgeH, [double]$requestedAge)) }
     if ($isDry) { $lines.Add('DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).') }
     if (-not $isAdmin) { $lines.Add('note: not running as Administrator - the Windows Temp root needs -Elevate (opt-in UAC) or an Administrator PowerShell.') }
@@ -3144,7 +3252,8 @@ function Invoke-TempClean {
         $extra = ''
         if ($it.vs_installer_extract) { $extra = ' (VS installer extraction folder)' }
         if ([string]$it.class -eq 'IN_USE_SKIPPED' -and [string]$it.in_use_detail) { $extra += (' · PROTECTED_IN_USE: ' + [string]$it.in_use_detail) }
-        $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}h · files {4} · target {5}{6}' -f [string]$it.class, [string]$it.name, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_hours, [int]$it.files, [string]$it.target, $extra))
+        $sysTag = Get-TempSysTag -Root ([string]$it.root)
+        $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}h · files {4} · target {5}{6}{7}' -f [string]$it.class, [string]$it.name, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_hours, [int]$it.files, [string]$it.target, $extra, $sysTag))
     }
     if (@($result.items).Count -eq 0) { $lines.Add('  (temp root is empty or missing)') }
     if (-not $isDry) {
