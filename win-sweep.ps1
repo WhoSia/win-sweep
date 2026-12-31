@@ -56,6 +56,17 @@
 .PARAMETER NoGit
     Skip git state checks (not recommended; only for machines without git).
 
+.PARAMETER Elevate
+    v0.5 opt-in UAC: when the current session is not Administrator, re-launch this script
+    as Administrator with Start-Process -Verb RunAs (original arguments forwarded safely,
+    -Elevate stripped to prevent a loop). Never elevates unless this switch is given.
+
+.PARAMETER IncludeSystemTemp
+    v0.5 opt-in: also sweep exactly the Windows Temp root (%SystemRoot%\Temp). Requires
+    Administrator; without it the root is skipped with SKIPPED_REQUIRES_ADMIN and a hint
+    to rerun with -Elevate. Every other Windows system path is refused (hard whitelist).
+    SoftwareDistribution\Download is never touched (unsafe without stopping the service).
+
 .PARAMETER MinAgeHours
     Do not touch candidates modified more recently than this many hours. Default 24.
 
@@ -144,6 +155,8 @@ param(
     [switch]$Force,
     [switch]$Json,
     [switch]$NoGit,
+    [switch]$Elevate,
+    [switch]$IncludeSystemTemp,
 
     [int]$MinAgeHours = 24,
     [int]$LockFreshMinutes = 60,
@@ -545,6 +558,62 @@ function Test-PathInUse {
         if ($line.IndexOf($Path, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
     }
     return $false
+}
+
+# ---------------------------------------------------------------------------
+# 2b. v0.5 strict in-use probe (shared by TempDryRun / TempClean / WorkSweep)
+#     Default ON, no opt-out. Never force-closes handles, never writes:
+#     content, mtime and attributes are left untouched by the probe.
+# ---------------------------------------------------------------------------
+$script:InUseProbeMaxFiles = 2000
+
+function Get-FileInUseDetail {
+    # Exclusive probe: open ReadWrite / FileShare.None, then close immediately.
+    # '' means free; anything else (sharing violation, access denied, other) is
+    # conservative IN_USE_SKIPPED material.
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        return ''
+    } catch [System.IO.IOException] {
+        $hr = 0
+        try { $hr = [int]$_.Exception.HResult } catch { $hr = 0 }
+        if ($hr -eq -2147024864 -or $hr -eq -2147024863) { return ('SHARING_VIOLATION 0x{0:X8}' -f $hr) }
+        if ($hr -eq -2147024891) { return 'ACCESS_DENIED' }
+        return ('PROBE_ERROR 0x{0:X8}' -f $hr)
+    } catch [System.UnauthorizedAccessException] {
+        return 'ACCESS_DENIED'
+    } catch {
+        return ('PROBE_ERROR: ' + $_.Exception.Message)
+    } finally {
+        if ($null -ne $fs) { try { $fs.Dispose() } catch { } }
+    }
+}
+
+function Get-TempEntryInUseDetail {
+    # File: exclusive probe. Folder: every file inside must pass (max 2000 files);
+    # one locked/denied/unenumerable file (or too many files) locks the WHOLE folder.
+    param([Parameter(Mandatory = $true)][string]$Path, [bool]$IsDir)
+    if (-not $IsDir) { return (Get-FileInUseDetail -FilePath $Path) }
+    $count = 0
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $sub = @()
+        try { $sub = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) }
+        catch { return ('ENUMERATION_FAILED: ' + $cur) }
+        foreach ($s in $sub) {
+            if (Test-IsReparse -Entry $s) { continue }
+            if ($s -is [System.IO.DirectoryInfo]) { $stack.Push($s.FullName); continue }
+            $count++
+            if ($count -gt $script:InUseProbeMaxFiles) { return ('FILE_LIMIT_EXCEEDED: >' + $script:InUseProbeMaxFiles + ' files') }
+            $d = Get-FileInUseDetail -FilePath $s.FullName
+            if ($d) { return ($d + ': ' + $s.Name) }
+        }
+    }
+    return ''
 }
 
 # ---------------------------------------------------------------------------
@@ -2625,7 +2694,7 @@ function Get-TempRootItems {
     foreach ($e in @($di.GetFileSystemInfos())) {
         $name = $e.Name
         if (Test-IsReparse -Entry $e) {
-            $items.Add([pscustomobject]@{ name = $name; path = $e.FullName; kind = 'file'; bytes = [long]0; files = 0; age_hours = 0.0; class = 'REPARSE_SKIPPED'; vs_installer_extract = $false })
+            $items.Add([pscustomobject]@{ name = $name; path = $e.FullName; kind = 'file'; bytes = [long]0; files = 0; age_hours = 0.0; class = 'REPARSE_SKIPPED'; vs_installer_extract = $false; root = $RootFull; in_use_detail = ''; reason = '' })
             continue
         }
         $isDir = ($e -is [System.IO.DirectoryInfo])
@@ -2674,26 +2743,161 @@ function Get-TempRootItems {
         $ageHours = 9999.0
         if ($newest -gt 0) { $ageHours = [math]::Round([math]::Max(0.0, ($nowTicks - $newest) / 36000000000.0), 2) }
         $cls = 'CANDIDATE'
+        $inUseDetail = ''
         if ($hasDiag -or ($script:DiagBypassNames -contains $name.ToLowerInvariant())) { $cls = 'PROTECTED_DIAG_BYPASS' }
         elseif ($hasHold) { $cls = 'PROTECTED_HOLD' }
         elseif (-not [string]::IsNullOrEmpty($hasSensitive)) { $cls = 'PROTECTED_SENSITIVE' }
         elseif ($freshLock) { $cls = 'ACTIVE_LOCK' }
         elseif ($ageHours -lt $MinAgeH) { $cls = 'RECENT' }
+        else {
+            # v0.5 strict IN_USE_SKIPPED: any locked / denied / unenumerable entry skips here.
+            $inUseDetail = Get-TempEntryInUseDetail -Path $e.FullName -IsDir $isDir
+            if ($inUseDetail) { $cls = 'IN_USE_SKIPPED' }
+        }
+        $reasonVal = ''
+        if ($cls -eq 'IN_USE_SKIPPED') { $reasonVal = 'PROTECTED_IN_USE' }
         $items.Add([pscustomobject]@{
             name = $name; path = $e.FullName; kind = $kind; bytes = [long]$bytes; files = [int]$files
             age_hours = [double]$ageHours; class = $cls; vs_installer_extract = [bool]($isDir -and $setupExe)
+            root = $RootFull; in_use_detail = [string]$inUseDetail; reason = $reasonVal
         })
     }
     return ,$items
 }
 
+# --- v0.5 admin opt-in (-Elevate) and hard-whitelisted Temp roots ----------
+
+function Get-IsElevated {
+    # Test seam: WINSWEEP_SIMULATE_NONADMIN=1 makes CI exercise the non-admin guard.
+    if ($env:WINSWEEP_SIMULATE_NONADMIN -eq '1') { return $false }
+    try {
+        $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $pr = [System.Security.Principal.WindowsPrincipal]::new($id)
+        return $pr.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
+}
+
+function Get-SystemTempRootFull {
+    $sys = $env:SystemRoot
+    if ([string]::IsNullOrWhiteSpace($sys)) { $sys = 'C:\Windows' }
+    try { return [System.IO.Path]::GetFullPath((Join-Path $sys 'Temp')).TrimEnd('\') }
+    catch { return 'C:\Windows\Temp' }
+}
+
+function Test-IsSystemTempRoot {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        $p = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+        return $p.Equals((Get-SystemTempRootFull), [System.StringComparison]::OrdinalIgnoreCase)
+    } catch { return $false }
+}
+
+function Test-HardSystemPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $posix = '/' + $Path.Replace('\', '/').ToLowerInvariant().Trim('/') + '/'
+    foreach ($seg in @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information')) {
+        if ($posix.IndexOf('/' + $seg + '/') -ge 0) { return $true }
+    }
+    return $false
+}
+
+function Resolve-TempCleanRoots {
+    # Hard whitelist: the user temp root plus - exactly - the Windows Temp root
+    # (only with -IncludeSystemTemp and Administrator). System32 and every other
+    # Windows system path is refused outright, dry-run included.
+    param([string]$PrimaryRoot, [bool]$IncludeSystemTemp, [bool]$IsAdmin, [bool]$IsDry)
+    $targets = [System.Collections.Generic.List[string]]::new()
+    $pFull = $PrimaryRoot
+    try { $pFull = [System.IO.Path]::GetFullPath($PrimaryRoot).TrimEnd('\') } catch { }
+    $targets.Add($pFull)
+    if ($IncludeSystemTemp) {
+        $sysFull = Get-SystemTempRootFull
+        $dup = $false
+        foreach ($t in $targets) { if ($t.Equals($sysFull, [System.StringComparison]::OrdinalIgnoreCase)) { $dup = $true } }
+        if (-not $dup) { $targets.Add($sysFull) }
+    }
+    $roots = [System.Collections.Generic.List[string]]::new()
+    $skipped = [System.Collections.Generic.List[string]]::new()
+    foreach ($t in $targets) {
+        if (Test-IsSystemTempRoot -Path $t) {
+            if (-not $IncludeSystemTemp) { throw ('refusing protected Temp root (pass -IncludeSystemTemp for the Windows Temp root only): ' + $t) }
+            if (-not $IsAdmin) { $skipped.Add($t); continue }
+            $roots.Add($t); continue
+        }
+        $prot = Get-ProtectedReason -Path $t
+        if ($null -ne $prot) {
+            if (Test-HardSystemPath -Path $t) { throw ('refusing protected system path: ' + $t + ' (' + $prot + ')') }
+            if (-not $IsDry) { throw ('refusing to clean a protected Temp root: ' + $t + ' (' + $prot + ')') }
+        }
+        $roots.Add($t)
+    }
+    return [pscustomobject]@{ roots = @($roots.ToArray()); skipped_requires_admin = @($skipped.ToArray()) }
+}
+
+function ConvertTo-ProcessArgument {
+    # Quote one argument for a Windows command line (CommandLineToArgvW rules).
+    param([AllowEmptyString()][string]$Value)
+    if ($null -eq $Value -or $Value.Length -eq 0) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return ('"' + $escaped + '"')
+}
+
+function Start-ElevatedSelf {
+    # Opt-in UAC relaunch (-Elevate only). -Elevate is stripped so the elevated
+    # child never loops; -NoExit keeps an interactive window open to read results.
+    $exe = Join-Path $PSHOME 'powershell.exe'
+    if ($PSVersionTable.PSEdition -eq 'Core') { $exe = Join-Path $PSHOME 'pwsh.exe' }
+    if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe' }
+    $keepOpen = (-not $Quiet.IsPresent) -and (-not $Json.IsPresent)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $parts.Add('-NoProfile'); $parts.Add('-ExecutionPolicy'); $parts.Add('Bypass')
+    if ($keepOpen) { $parts.Add('-NoExit') }
+    $parts.Add('-File'); $parts.Add((ConvertTo-ProcessArgument -Value $PSCommandPath))
+    foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+        if ($kv.Key -eq 'Elevate') { continue }
+        $v = $kv.Value
+        if ($v -is [System.Management.Automation.SwitchParameter]) {
+            if ($v.IsPresent) { $parts.Add('-' + $kv.Key) }
+            elseif ($kv.Key -eq 'ProtectSourcePdf') { $parts.Add('-ProtectSourcePdf:$false') }
+            continue
+        }
+        if ($v -is [string]) { $parts.Add('-' + $kv.Key); $parts.Add((ConvertTo-ProcessArgument -Value $v)); continue }
+        if ($v -is [System.Collections.IEnumerable]) {
+            $joined = (@($v | ForEach-Object { [string]$_ }) -join ',')
+            $parts.Add('-' + $kv.Key); $parts.Add((ConvertTo-ProcessArgument -Value $joined)); continue
+        }
+        $parts.Add('-' + $kv.Key); $parts.Add((ConvertTo-ProcessArgument -Value ([string]$v)))
+    }
+    $argStr = ($parts.ToArray() -join ' ')
+    try {
+        Start-Process -FilePath $exe -Verb RunAs -ArgumentList $argStr | Out-Null
+    } catch {
+        Write-Output ('ELEVATION_FAILED: ' + $_.Exception.Message)
+        exit 1
+    }
+    Write-Output 'ELEVATION_LAUNCHED: Administrator window requested (opt-in UAC). Accept the UAC prompt to continue.'
+    Write-Output ('  Audit log: ' + $AuditDir)
+    Write-Output ('  args: ' + $argStr)
+}
+
 function Invoke-TempDryRun {
+    $isAdmin = Get-IsElevated
     $root = $TempRoot
     if ([string]::IsNullOrWhiteSpace($root)) { $root = $env:TEMP }
     $rootFull = $root
     try { $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\') } catch { }
+    $rootPlan = Resolve-TempCleanRoots -PrimaryRoot $root -IncludeSystemTemp ([bool]$IncludeSystemTemp) -IsAdmin $isAdmin -IsDry $true
     $nowUtc = (Get-Date).ToUniversalTime()
-    $items = Get-TempRootItems -RootFull $rootFull -MinAgeH ([double]$MinTempAgeHours) -LockFreshM 60.0
+    $allItems = [System.Collections.Generic.List[object]]::new()
+    foreach ($rf in @($rootPlan.roots)) {
+        $part = Get-TempRootItems -RootFull $rf -MinAgeH ([double]$MinTempAgeHours) -LockFreshM 60.0
+        foreach ($it in $part) { $allItems.Add($it) }
+    }
+    $items = $allItems.ToArray()
     $candidates = @($items | Where-Object { $_.class -eq 'CANDIDATE' } | Sort-Object @{ Expression = { $_.bytes }; Descending = $true }, @{ Expression = { $_.name }; Ascending = $true })
     $others = @($items | Where-Object { $_.class -ne 'CANDIDATE' } | Sort-Object @{ Expression = { $_.bytes }; Descending = $true }, @{ Expression = { $_.name }; Ascending = $true })
     $ordered = [System.Collections.Generic.List[object]]::new()
@@ -2702,25 +2906,39 @@ function Invoke-TempDryRun {
     $candBytes = [long]0
     foreach ($c in $candidates) { $candBytes += [long]$c.bytes }
     $protCount = 0
-    foreach ($o in $others) { if (([string]$o.class).StartsWith('PROTECTED')) { $protCount++ } }
+    $inUseCount = 0
+    foreach ($o in $others) {
+        if (([string]$o.class).StartsWith('PROTECTED') -or ([string]$o.class) -eq 'IN_USE_SKIPPED') { $protCount++ }
+        if ([string]$o.class -eq 'IN_USE_SKIPPED') { $inUseCount++ }
+    }
     $result = [pscustomobject]@{
         temp_root = $rootFull
+        roots = @($rootPlan.roots)
+        include_system_temp = [bool]$IncludeSystemTemp
+        elevated = [bool]$isAdmin
+        skipped_requires_admin = @($rootPlan.skipped_requires_admin)
         min_age_hours = [double]$MinTempAgeHours
         scanned_at = $nowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
         items = $ordered.ToArray()
         candidate_count = $candidates.Count
         candidate_bytes = $candBytes
         protected_count = $protCount
+        in_use_count = $inUseCount
         read_only = $true
         note = 'DRY-RUN only - TempDryRun never deletes or moves anything.'
     }
     if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 6); return }
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add(('=== win-sweep TempDryRun === root {0} · entries {1} · candidates {2} ({3}) · protected {4}' -f $result.temp_root, $ordered.Count, $candidates.Count, (Format-ByteSize $candBytes), $protCount))
+    $lines.Add(('=== win-sweep TempDryRun === root {0} · entries {1} · candidates {2} ({3}) · protected {4} · in-use {5}' -f $result.temp_root, $ordered.Count, $candidates.Count, (Format-ByteSize $candBytes), $protCount, $inUseCount))
     $lines.Add('DRY-RUN - nothing will be deleted. Classify only; delete manually after review.')
+    if (-not $isAdmin) { $lines.Add('note: not running as Administrator - the Windows Temp root needs -Elevate (opt-in UAC) or an Administrator PowerShell.') }
+    foreach ($sk in @($result.skipped_requires_admin)) {
+        $lines.Add(('  [SKIPPED_REQUIRES_ADMIN] {0} · ADMIN_REQUIRED: rerun with -Elevate (opt-in UAC) or from an Administrator PowerShell' -f [string]$sk))
+    }
     foreach ($it in $ordered) {
         $extra = ''
         if ($it.vs_installer_extract) { $extra = ' (VS installer extraction folder)' }
+        if ([string]$it.class -eq 'IN_USE_SKIPPED' -and [string]$it.in_use_detail) { $extra += (' · PROTECTED_IN_USE: ' + [string]$it.in_use_detail) }
         $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}h · files {4}{5}' -f $it.class, $it.name, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_hours, [int]$it.files, $extra))
     }
     if ($ordered.Count -eq 0) { $lines.Add('  (temp root is empty or missing)') }
@@ -2783,21 +3001,24 @@ function Invoke-TempClean {
     }
     $isDry = $true
     if ($Apply -and (-not $WhatIfPreference)) { $isDry = $false }
-    if ((-not $isDry) -and ($null -ne (Get-ProtectedReason -Path $rootFull))) {
-        throw ('refusing to clean a protected Temp root: ' + $rootFull)
-    }
+    $isAdmin = Get-IsElevated
+    $rootPlan = Resolve-TempCleanRoots -PrimaryRoot $root -IncludeSystemTemp ([bool]$IncludeSystemTemp) -IsAdmin $isAdmin -IsDry $isDry
     $nowUtc = [DateTime]::UtcNow
-    $items = Get-TempRootItems -RootFull $rootFull -MinAgeH $minAgeH -LockFreshM 60.0
     $cmdLines = $null
-    if ($items.Count -gt 0) { $cmdLines = Get-ActiveProcessCommandLines }
-    foreach ($it in $items) {
-        $targetVal = Get-TempCleanTarget -Name ([string]$it.name) -IsDir ([string]$it.kind -eq 'dir') -VsInstallerExtract ([bool]$it.vs_installer_extract)
-        $it | Add-Member -NotePropertyName target -NotePropertyValue $targetVal -Force
-        $it | Add-Member -NotePropertyName status -NotePropertyValue 'planned' -Force
-        if ($it.class -eq 'CANDIDATE') {
-            $prot = Get-TempExtraProtection -Name ([string]$it.name)
-            if ($prot) { $it.class = $prot }
-            elseif (Test-PathInUse -Path ([string]$it.path) -CommandLines $cmdLines) { $it.class = 'ACTIVE_PROCESS' }
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($rf in @($rootPlan.roots)) {
+        $part = Get-TempRootItems -RootFull $rf -MinAgeH $minAgeH -LockFreshM 60.0
+        if ($part.Count -gt 0 -and $null -eq $cmdLines) { $cmdLines = Get-ActiveProcessCommandLines }
+        foreach ($it in $part) {
+            $targetVal = Get-TempCleanTarget -Name ([string]$it.name) -IsDir ([string]$it.kind -eq 'dir') -VsInstallerExtract ([bool]$it.vs_installer_extract)
+            $it | Add-Member -NotePropertyName target -NotePropertyValue $targetVal -Force
+            $it | Add-Member -NotePropertyName status -NotePropertyValue 'planned' -Force
+            if ($it.class -eq 'CANDIDATE') {
+                $prot = Get-TempExtraProtection -Name ([string]$it.name)
+                if ($prot) { $it.class = $prot }
+                elseif (Test-PathInUse -Path ([string]$it.path) -CommandLines $cmdLines) { $it.class = 'ACTIVE_PROCESS' }
+            }
+            $items.Add($it)
         }
     }
     $prio = @{ 'VS_INSTALLER' = 0; 'PYTEST_OF' = 1; 'VSCODE_STABLE_USER' = 2; 'PIP_NPM' = 3; 'TMP_NODE' = 4; 'OTHER' = 5 }
@@ -2819,32 +3040,48 @@ function Invoke-TempClean {
     foreach ($c in $candArr) { $candBytes += [long]$c.bytes }
     $protCount = 0
     $activeCount = 0
+    $inUseCount = 0
     foreach ($o in $otherArr) {
-        if (([string]$o.class).StartsWith('PROTECTED')) { $protCount++ }
+        if (([string]$o.class).StartsWith('PROTECTED') -or ([string]$o.class) -eq 'IN_USE_SKIPPED') { $protCount++ }
         if ([string]$o.class -eq 'ACTIVE_PROCESS') { $activeCount++ }
+        if ([string]$o.class -eq 'IN_USE_SKIPPED') { $inUseCount++ }
     }
     $noteTxt = 'DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).'
     $result = [pscustomobject]@{
-        mode = 'TempClean'; temp_root = $rootFull; min_age_hours = [double]$minAgeH
+        mode = 'TempClean'; temp_root = $rootFull; roots = @($rootPlan.roots)
+        include_system_temp = [bool]$IncludeSystemTemp; elevated = [bool]$isAdmin
+        skipped_requires_admin = @($rootPlan.skipped_requires_admin)
+        min_age_hours = [double]$minAgeH
         min_age_requested = [double]$requestedAge; min_age_clamped = [bool]$clamped
         scanned_at = $nowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
         dry_run = [bool]$isDry; applied = $false; permanent = [bool]$permanentEff
         items = @($candArr + $otherArr); candidates = $candArr; targets = $targetRows.ToArray()
         candidate_count = $candArr.Count; candidate_bytes = $candBytes; protected_count = $protCount
-        active_count = $activeCount; deleted_count = 0; deleted_bytes = [long]0; locked_count = 0; failed_count = 0
+        active_count = $activeCount; in_use_count = $inUseCount
+        deleted_count = 0; deleted_bytes = [long]0; locked_count = 0; failed_count = 0
         errors = @(); note = $noteTxt
     }
     if (-not $isDry) {
         $errs = [System.Collections.Generic.List[string]]::new()
         foreach ($c in $candArr) {
             $cpath = [string]$c.path
-            if (-not (Test-TempPathWithin -Path $cpath -Root $rootFull)) {
+            if (-not (Test-TempPathWithin -Path $cpath -Root ([string]$c.root))) {
                 $c.status = 'refused'
                 $errs.Add('REFUSED: ' + $cpath)
                 Write-AuditEntry -Action 'tempclean' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status 'refused' -Reason 'OUTSIDE_TEMP_ROOT'
                 continue
             }
             if (-not (Test-Path -LiteralPath $cpath)) { $c.status = 'missing'; continue }
+            # v0.5: re-probe right before the move - anything that became busy is skipped.
+            $reprobe = Get-TempEntryInUseDetail -Path $cpath -IsDir ([string]$c.kind -eq 'dir')
+            if ($reprobe) {
+                $c.status = 'in_use_skipped'
+                $c | Add-Member -NotePropertyName reason -NotePropertyValue 'PROTECTED_IN_USE' -Force
+                $c | Add-Member -NotePropertyName in_use_detail -NotePropertyValue $reprobe -Force
+                $result.in_use_count = [int]$result.in_use_count + 1
+                Write-AuditEntry -Action 'tempclean' -Path $cpath -Category ([string]$c.target) -Bytes ([long]$c.bytes) -Status 'in_use_skipped' -Reason ('PROTECTED_IN_USE: ' + $reprobe)
+                continue
+            }
             try {
                 if ($permanentEff) {
                     Remove-Item -LiteralPath $cpath -Recurse -Force -ErrorAction Stop
@@ -2881,12 +3118,17 @@ function Invoke-TempClean {
     $label = 'DRY-RUN'
     if (-not $isDry) { $label = 'APPLY' }
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add(('=== win-sweep TempClean ({0}) === root {1} · min age {2:0.##}h · entries {3} · candidates {4} ({5}) · protected {6}' -f $label, $result.temp_root, [double]$result.min_age_hours, @($result.items).Count, $result.candidate_count, (Format-ByteSize ([long]$result.candidate_bytes)), $result.protected_count))
+    $lines.Add(('=== win-sweep TempClean ({0}) === root {1} · min age {2:0.##}h · entries {3} · candidates {4} ({5}) · protected {6} · in-use {7}' -f $label, $result.temp_root, [double]$result.min_age_hours, @($result.items).Count, $result.candidate_count, (Format-ByteSize ([long]$result.candidate_bytes)), $result.protected_count, [int]$result.in_use_count))
     if ($clamped) { $lines.Add(('note: -TempMinAgeHours clamped to {0:0.##}h (requested {1:0.##}h; floor 1h).' -f [double]$minAgeH, [double]$requestedAge)) }
     if ($isDry) { $lines.Add('DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).') }
+    if (-not $isAdmin) { $lines.Add('note: not running as Administrator - the Windows Temp root needs -Elevate (opt-in UAC) or an Administrator PowerShell.') }
+    foreach ($sk in @($result.skipped_requires_admin)) {
+        $lines.Add(('  [SKIPPED_REQUIRES_ADMIN] {0} · ADMIN_REQUIRED: rerun with -Elevate (opt-in UAC) or from an Administrator PowerShell' -f [string]$sk))
+    }
     foreach ($it in @($result.items)) {
         $extra = ''
         if ($it.vs_installer_extract) { $extra = ' (VS installer extraction folder)' }
+        if ([string]$it.class -eq 'IN_USE_SKIPPED' -and [string]$it.in_use_detail) { $extra += (' · PROTECTED_IN_USE: ' + [string]$it.in_use_detail) }
         $lines.Add(('  [{0,-22}] {1} · {2} · age {3:0.0}h · files {4} · target {5}{6}' -f [string]$it.class, [string]$it.name, (Format-ByteSize ([long]$it.bytes)), [double]$it.age_hours, [int]$it.files, [string]$it.target, $extra))
     }
     if (@($result.items).Count -eq 0) { $lines.Add('  (temp root is empty or missing)') }
@@ -4040,6 +4282,14 @@ if (-not [string]::IsNullOrEmpty($QuarantineDir)) { $QuarantineDir = Get-FullPat
 if ([string]::IsNullOrWhiteSpace($MonitorDir)) { $MonitorDir = Join-Path $env:LOCALAPPDATA 'WinSweep\monitor' }
 $MonitorDir = Get-FullPath $MonitorDir
 if (-not [string]::IsNullOrWhiteSpace($ArchiveDir)) { $ArchiveDir = Get-FullPath $ArchiveDir }
+
+# v0.5 opt-in UAC: only an explicit -Elevate relaunches; never automatic.
+if ($Elevate) {
+    if (-not (Get-IsElevated)) {
+        Start-ElevatedSelf
+        exit 0
+    }
+}
 
 switch ($Mode) {
     'Status'      { Invoke-StatusMode }
