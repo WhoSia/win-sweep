@@ -78,6 +78,54 @@ function Assert-Contains {
     }
 }
 
+function Get-WinSweepFunctionScriptBlocks {
+    # AST-extracts named function definitions from win-sweep.ps1 and returns them as
+    # script blocks. Dot-source them (". $sb") in the stage scope to unit-test pure
+    # helpers without running the script entry point.
+    param([Parameter(Mandatory = $true)][string[]]$Names)
+    $parseTokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoDir 'win-sweep.ps1'), [ref]$parseTokens, [ref]$parseErrors)
+    if ($parseErrors -and @($parseErrors).Count -gt 0) { throw 'win-sweep.ps1 parse errors while extracting helper functions' }
+    $defs = @($ast.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($Names -contains $n.Name) }, $true))
+    if ($defs.Count -ne @($Names).Count) { throw ("expected {0} helper definition(s) ({1}), found {2}" -f @($Names).Count, ($Names -join ','), $defs.Count) }
+    $blocks = [System.Collections.Generic.List[object]]::new()
+    foreach ($d in $defs) { $blocks.Add([scriptblock]::Create($d.Extent.Text)) }
+    return $blocks.ToArray()
+}
+
+function Invoke-ProcessStartInfo {
+    # Runs a native command from one raw command-line string (the way Start-Process
+    # passes -ArgumentList) and returns exit code + text. Used to verify the -Elevate
+    # relaunch argument string in a child without showing a UAC prompt.
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [Parameter(Mandatory = $true)][string]$Arguments
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outText = $proc.StandardOutput.ReadToEnd()
+    $errText = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $proc.ExitCode; Text = $outText; ErrorText = $errText }
+}
+
+function Get-DryElevateArgsLine {
+    # Pulls the "  args: ..." line printed by the WINSWEEP_ELEVATE_DRY=1 seam.
+    param([string]$Text)
+    $argsLine = ''
+    foreach ($ln in ($Text -split "`n")) {
+        if ($ln -match '^\s*args:\s*(.+)$') { $argsLine = $Matches[1].Trim() }
+    }
+    return $argsLine
+}
+
 function New-Fixture {
     # Small aged fixture tree under RUNNER_TEMP: a node_modules with manifest,
     # a __pycache__, a tmp_* folder and a DiagOutputDir bypass 0-byte file.
@@ -841,6 +889,174 @@ Invoke-Stage -Name 'TempClean v0.5 -Elevate on Administrator session (no relaunc
 }
 
 # -----------------------------------------------------------------------------
+# 2c2b. Q179 -Elevate arg builder + script-scope $PSBoundParameters regression
+#       + TempClean/TempDryRun roots label and [SYS] tag (steering UX item)
+# -----------------------------------------------------------------------------
+Invoke-Stage -Name 'Elevate arg builder (Q179: bound params kept, -Elevate stripped, switch-colon)' -Body {
+    $defs = @(Get-WinSweepFunctionScriptBlocks -Names @('ConvertTo-PsLiteral', 'ConvertTo-ProcessArgument', 'Build-ElevateArgumentList'))
+    foreach ($sb in $defs) { . $sb }
+    $sp = 'C:\Tools\win sweep\win-sweep.ps1'
+    $swOn = [System.Management.Automation.SwitchParameter]::new($true)
+    $swOff = [System.Management.Automation.SwitchParameter]::new($false)
+    $p1 = @{ Mode = 'TempClean'; Elevate = $swOn; IncludeSystemTemp = $swOn; Apply = $swOn; Json = $swOn }
+    $a1 = Build-ElevateArgumentList -BoundParameters $p1 -ScriptPath $sp
+    Write-Host ("args1: " + $a1)
+    Assert-Contains $a1 '-NoProfile'
+    Assert-Contains $a1 '-ExecutionPolicy Bypass'
+    Assert-Contains $a1 '-Command "'
+    Assert-Contains $a1 ("& '" + $sp + "'")
+    Assert-Contains $a1 '-Mode TempClean'
+    Assert-Contains $a1 '-IncludeSystemTemp'
+    Assert-Contains $a1 '-Apply'
+    Assert-Contains $a1 '-Json'
+    if ($a1 -match '-Elevate') { throw ('relaunch args must not contain -Elevate: ' + $a1) }
+    if ($a1 -match '-NoExit') { throw ('non-interactive (-Json) run must not add -NoExit: ' + $a1) }
+    if ($a1 -match ' -File ') { throw ('relaunch must use -Command, not -File: ' + $a1) }
+
+    $p2 = @{ Mode = 'WorkSweep'; Elevate = $swOn; ProtectSourcePdf = $swOff; WorkRoot = 'C:\My Work\Codex' }
+    $a2 = Build-ElevateArgumentList -BoundParameters $p2 -ScriptPath $sp -KeepOpen
+    Write-Host ("args2: " + $a2)
+    Assert-Contains $a2 '-NoExit'
+    Assert-Contains $a2 '-Mode WorkSweep'
+    Assert-Contains $a2 '-ProtectSourcePdf:$false'
+    Assert-Contains $a2 ("-WorkRoot 'C:\My Work\Codex'")
+    if ($a2 -match '-Elevate') { throw ('relaunch args must not contain -Elevate: ' + $a2) }
+
+    $p3 = @{ Mode = 'Scan'; Elevate = $swOn; Roots = @('C:\a b', 'C:\c'); MinAgeHours = 24 }
+    $a3 = Build-ElevateArgumentList -BoundParameters $p3 -ScriptPath 'C:\win-sweep.ps1'
+    Assert-Contains $a3 ("-Roots 'C:\a b','C:\c'")
+    Assert-Contains $a3 '-MinAgeHours 24'
+    if ($a3 -match '-Elevate') { throw ('relaunch args must not contain -Elevate: ' + $a3) }
+
+    $p4 = @{ Elevate = $swOn }
+    $a4 = Build-ElevateArgumentList -BoundParameters $p4 -ScriptPath 'C:\win-sweep.ps1'
+    if ($a4 -match '-Mode') { throw ('only -Elevate bound: child should keep the default Mode: ' + $a4) }
+    if ($a4 -match '-Elevate') { throw ('relaunch args must not contain -Elevate: ' + $a4) }
+    Assert-Contains $a4 ("& 'C:\win-sweep.ps1'")
+}
+
+Invoke-Stage -Name 'Temp roots label + [SYS] tag helpers (roots for 2 roots, [SYS] for Windows Temp)' -Body {
+    $defs = @(Get-WinSweepFunctionScriptBlocks -Names @('Get-SystemTempRootFull', 'Test-IsSystemTempRoot', 'Format-TempRootsLabel', 'Get-TempSysTag'))
+    foreach ($sb in $defs) { . $sb }
+    $userTemp = 'C:\Users\runner\AppData\Local\Temp'
+    $sysTemp = Join-Path $env:SystemRoot 'Temp'
+    $l1 = Format-TempRootsLabel -Roots @($userTemp) -Primary $userTemp
+    if ($l1 -ne ('root ' + $userTemp)) { throw ('single root label wrong: ' + $l1) }
+    $l2 = Format-TempRootsLabel -Roots @($userTemp, $sysTemp) -Primary $userTemp
+    if ($l2 -ne ('roots ' + $userTemp + ', ' + $sysTemp)) { throw ('two root label wrong: ' + $l2) }
+    $l0 = Format-TempRootsLabel -Roots @() -Primary $sysTemp
+    if ($l0 -ne ('root ' + $sysTemp)) { throw ('fallback root label wrong: ' + $l0) }
+    $tSys = Get-TempSysTag -Root $sysTemp
+    if ($tSys -notmatch '^ .*\[SYS\]$') { throw ('system temp item should carry [SYS]: ' + $tSys) }
+    $tUser = Get-TempSysTag -Root $userTemp
+    if ($tUser -ne '') { throw ('user temp item must not carry [SYS]: ' + $tUser) }
+}
+
+Invoke-Stage -Name 'Elevate non-admin simulation (Q179: script-scope $PSBoundParameters forwarded, workdir kept)' -Body {
+    $prevNon = $env:WINSWEEP_SIMULATE_NONADMIN
+    $prevDry = $env:WINSWEEP_ELEVATE_DRY
+    $env:WINSWEEP_SIMULATE_NONADMIN = '1'
+    $env:WINSWEEP_ELEVATE_DRY = '1'
+    try {
+        # -Apply is present on purpose: the dry seam returns before any mode runs, so
+        # nothing is cleaned, and the test proves -Apply reaches the relaunch args.
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-Elevate', '-IncludeSystemTemp', '-Apply', '-Json', '-AuditDir', $auditDir)
+    } finally {
+        if ($null -eq $prevNon) { Remove-Item Env:WINSWEEP_SIMULATE_NONADMIN -ErrorAction SilentlyContinue } else { $env:WINSWEEP_SIMULATE_NONADMIN = $prevNon }
+        if ($null -eq $prevDry) { Remove-Item Env:WINSWEEP_ELEVATE_DRY -ErrorAction SilentlyContinue } else { $env:WINSWEEP_ELEVATE_DRY = $prevDry }
+    }
+    Assert-Contains $t 'ELEVATION_DRY_RUN'
+    if ($t -match 'ELEVATION_LAUNCHED') { throw 'WINSWEEP_ELEVATE_DRY must not launch Start-Process' }
+    $argsLine = Get-DryElevateArgsLine -Text $t
+    Write-Host ("relaunch args: " + $argsLine)
+    if ([string]::IsNullOrEmpty($argsLine)) { throw 'elevation dry-run printed no args line' }
+    Assert-Contains $argsLine '-Mode TempClean'
+    Assert-Contains $argsLine '-IncludeSystemTemp'
+    Assert-Contains $argsLine '-Apply'
+    Assert-Contains $argsLine '-Json'
+    Assert-Contains $argsLine ("-AuditDir '" + $auditDir + "'")
+    if ($argsLine -match '-Elevate') { throw ('-Elevate leaked into the relaunch args: ' + $argsLine) }
+    if ($argsLine -match '-NoExit') { throw ('-Json relaunch must not add -NoExit: ' + $argsLine) }
+    $workLine = ''
+    foreach ($ln in ($t -split "`n")) {
+        if ($ln -match '^\s*workdir:\s*(.+)$') { $workLine = $Matches[1].Trim() }
+    }
+    if ([string]::IsNullOrEmpty($workLine)) { throw 'elevation dry-run printed no workdir line' }
+    if ($workLine -match '(?i)\\system32$') { throw ('relaunch workdir fell back to System32: ' + $workLine) }
+    if ($workLine.TrimEnd('\') -ine $RepoDir.TrimEnd('\')) { throw ('relaunch workdir should be the caller directory: ' + $workLine + ' (expected ' + $RepoDir + ')') }
+}
+
+Invoke-Stage -Name 'Elevate relaunch round-trip (Q179: child binds -Mode TempClean and -TempRoot after -Command)' -Body {
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $fx = Join-Path $stateDir 'elevate-args-fixture'
+    if (Test-Path -LiteralPath $fx) { Remove-Item -LiteralPath $fx -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Join-Path $fx 'old_misc') | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $fx 'old_misc\x.bin'), ('X' * 30), $ascii)
+    Get-ChildItem -LiteralPath $fx -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-5)
+        $_.CreationTime = (Get-Date).AddDays(-5)
+    }
+    (Get-Item -LiteralPath $fx).LastWriteTime = (Get-Date).AddDays(-5)
+    $prevNon = $env:WINSWEEP_SIMULATE_NONADMIN
+    $prevDry = $env:WINSWEEP_ELEVATE_DRY
+    $env:WINSWEEP_SIMULATE_NONADMIN = '1'
+    $env:WINSWEEP_ELEVATE_DRY = '1'
+    try {
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-Elevate', '-TempRoot', $fx, '-AuditDir', $auditDir, '-Json')
+    } finally {
+        if ($null -eq $prevNon) { Remove-Item Env:WINSWEEP_SIMULATE_NONADMIN -ErrorAction SilentlyContinue } else { $env:WINSWEEP_SIMULATE_NONADMIN = $prevNon }
+        if ($null -eq $prevDry) { Remove-Item Env:WINSWEEP_ELEVATE_DRY -ErrorAction SilentlyContinue } else { $env:WINSWEEP_ELEVATE_DRY = $prevDry }
+    }
+    $argsLine = Get-DryElevateArgsLine -Text $t
+    if ([string]::IsNullOrEmpty($argsLine)) { throw 'elevation dry-run printed no args line' }
+    Write-Host ("relaunch args: " + $argsLine)
+    Assert-Contains $argsLine '-Mode TempClean'
+    Assert-Contains $argsLine ("-TempRoot '" + $fx + "'")
+    $r = Invoke-ProcessStartInfo -Exe $psExe -Arguments $argsLine
+    if ($r.ExitCode -ne 0) { throw ("relaunch child exited " + $r.ExitCode + ": " + $r.ErrorText) }
+    $obj = $r.Text | ConvertFrom-Json
+    if ([string]$obj.mode -ne 'TempClean') { throw ('relaunch child ran the wrong mode: ' + $obj.mode) }
+    if ([string]$obj.temp_root -ne $fx) { throw ('relaunch child temp_root mismatch: ' + $obj.temp_root) }
+    if ($obj.dry_run -ne $true) { throw 'relaunch child should stay a dry run' }
+    if ([int]$obj.candidate_count -lt 1) { throw 'relaunch child saw no candidate' }
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'old_misc\x.bin'))) { throw 'relaunch child removed fixture content' }
+}
+
+Invoke-Stage -Name 'TempClean -IncludeSystemTemp admin header (roots label + [SYS] tag)' -Body {
+    $isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) { Write-Host 'runner is not Administrator - skipping the -IncludeSystemTemp header assertion'; return }
+    $tc = Join-Path $stateDir 'tempclean-syshdr-fixture'
+    if (Test-Path -LiteralPath $tc) { Remove-Item -LiteralPath $tc -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Join-Path $tc 'old_misc') | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $tc 'old_misc\x.bin'), ('H' * 30), $ascii)
+    Get-ChildItem -LiteralPath $tc -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-5)
+        $_.CreationTime = (Get-Date).AddDays(-5)
+    }
+    (Get-Item -LiteralPath $tc).LastWriteTime = (Get-Date).AddDays(-5)
+    $sysTemp = Join-Path $env:SystemRoot 'Temp'
+    $probe = Join-Path $sysTemp ('winsweep-ci-sysprobe-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $probe | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $probe 'sys-probe.tmp'), ('S' * 40), $ascii)
+    (Get-Item -LiteralPath $probe).LastWriteTime = (Get-Date).AddDays(-5)
+    (Get-Item -LiteralPath (Join-Path $probe 'sys-probe.tmp')).LastWriteTime = (Get-Date).AddDays(-5)
+    try {
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-IncludeSystemTemp', '-AuditDir', $auditDir)
+    } finally {
+        if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Recurse -Force }
+    }
+    $hdr = @($t -split "`n" | Where-Object { $_ -match 'win-sweep TempClean \(DRY-RUN\) ===' })
+    if ($hdr.Count -ne 1) { throw 'TempClean header line missing' }
+    if ($hdr[0] -notmatch [regex]::Escape('roots ' + $tc + ', ' + $sysTemp)) { throw ('header should list both roots: ' + $hdr[0]) }
+    $probeName = Split-Path -Leaf $probe
+    $hit = @($t -split "`n" | Where-Object { $_ -match [regex]::Escape($probeName) })
+    if ($hit.Count -lt 1) { throw ('Windows Temp probe item missing from tempclean output: ' + $probeName) }
+    if ($hit[0] -notmatch '\[SYS\]') { throw ('Windows Temp item should carry the [SYS] tag: ' + $hit[0]) }
+}
+
+# -----------------------------------------------------------------------------
 # 2c3. v0.5 WorkSweep (work\packages, render cache, test .exe; outputs/.git/IN_USE protected)
 # -----------------------------------------------------------------------------
 Invoke-Stage -Name 'Build WorkSweep fixture' -Body {
@@ -995,6 +1211,38 @@ Invoke-Stage -Name 'WorkSweep -Apply (Recycle Bin; outputs, source.pdf, IN_USE s
     if (-not (Test-Path -LiteralPath $audit)) { throw 'audit jsonl missing after WorkSweep' }
     $auditText = Get-Content -LiteralPath $audit -Raw
     if ($auditText -notmatch '"action":"worksweep"') { throw 'worksweep audit entry missing' }
+}
+
+Invoke-Stage -Name 'Elevate relaunch round-trip (Q179: -ProtectSourcePdf:$false via -Command)' -Body {
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $script = Join-Path $RepoDir 'win-sweep.ps1'
+    $ws = Join-Path $stateDir 'worksweep-fixture'
+    $prevNon = $env:WINSWEEP_SIMULATE_NONADMIN
+    $prevDry = $env:WINSWEEP_ELEVATE_DRY
+    $env:WINSWEEP_SIMULATE_NONADMIN = '1'
+    $env:WINSWEEP_ELEVATE_DRY = '1'
+    try {
+        # -File cannot parse -Switch:$false, so the non-admin parent call uses -Command too.
+        $cmd = "& '" + $script.Replace("'", "''") + "' -Mode WorkSweep -Elevate -ProtectSourcePdf:`$false -WorkRoot '" + $ws.Replace("'", "''") + "' -AuditDir '" + $auditDir.Replace("'", "''") + "' -Json"
+        $r0 = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd)
+    } finally {
+        if ($null -eq $prevNon) { Remove-Item Env:WINSWEEP_SIMULATE_NONADMIN -ErrorAction SilentlyContinue } else { $env:WINSWEEP_SIMULATE_NONADMIN = $prevNon }
+        if ($null -eq $prevDry) { Remove-Item Env:WINSWEEP_ELEVATE_DRY -ErrorAction SilentlyContinue } else { $env:WINSWEEP_ELEVATE_DRY = $prevDry }
+    }
+    if ($r0.ExitCode -ne 0) { throw ("elevate dry run failed (" + $r0.ExitCode + "): " + $r0.Text) }
+    $argsLine = Get-DryElevateArgsLine -Text $r0.Text
+    Write-Host ("relaunch args: " + $argsLine)
+    if ([string]::IsNullOrEmpty($argsLine)) { throw 'elevation dry-run printed no args line' }
+    Assert-Contains $argsLine '-Mode WorkSweep'
+    Assert-Contains $argsLine '-ProtectSourcePdf:$false'
+    Assert-Contains $argsLine ("-WorkRoot '" + $ws + "'")
+    if ($argsLine -match '-Elevate') { throw ('-Elevate leaked into the relaunch args: ' + $argsLine) }
+    $r = Invoke-ProcessStartInfo -Exe $psExe -Arguments $argsLine
+    if ($r.ExitCode -ne 0) { throw ("relaunch child exited " + $r.ExitCode + ": " + $r.ErrorText) }
+    $obj = $r.Text | ConvertFrom-Json
+    if ([string]$obj.mode -ne 'WorkSweep') { throw ('relaunch child ran the wrong mode: ' + $obj.mode) }
+    if ($obj.protect_source_pdf -ne $false) { throw 'relaunch child did not receive -ProtectSourcePdf:$false' }
+    if ([string]$obj.work_root -ne $ws) { throw ('relaunch child work_root mismatch: ' + $obj.work_root) }
 }
 
 # -----------------------------------------------------------------------------
