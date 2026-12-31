@@ -706,6 +706,141 @@ Invoke-Stage -Name 'TempClean -Apply second pass (nothing left)' -Body {
 }
 
 # -----------------------------------------------------------------------------
+# 2c2. v0.5 strict IN_USE_SKIPPED probe + -Elevate / -IncludeSystemTemp guards
+# -----------------------------------------------------------------------------
+Invoke-Stage -Name 'TempClean v0.5 IN_USE_SKIPPED file lock (TempDryRun + Apply)' -Body {
+    $lk = Join-Path $stateDir 'tempclean-inuse-file'
+    if (Test-Path -LiteralPath $lk) { Remove-Item -LiteralPath $lk -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $lk | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $lk 'locked.tmp'), ('L' * 50), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $lk 'free.tmp'), ('F' * 50), $ascii)
+    Get-ChildItem -LiteralPath $lk -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-5)
+        $_.CreationTime = (Get-Date).AddDays(-5)
+    }
+    (Get-Item -LiteralPath $lk).LastWriteTime = (Get-Date).AddDays(-5)
+    $lockedPath = Join-Path $lk 'locked.tmp'
+    $fs = [System.IO.File]::Open($lockedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'TempDryRun', '-TempRoot', $lk, '-Json')
+        $dry = $t | ConvertFrom-Json
+        if ([int]$dry.in_use_count -ne 1) { throw ("TempDryRun expected in_use_count 1, got " + $dry.in_use_count) }
+        $dryByName = @{}
+        foreach ($it in @($dry.items)) { $dryByName[[string]$it.name] = $it }
+        if ([string]$dryByName['locked.tmp'].class -ne 'IN_USE_SKIPPED') { throw ('TempDryRun locked.tmp class should be IN_USE_SKIPPED, got ' + $dryByName['locked.tmp'].class) }
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $lk, '-AuditDir', $auditDir, '-Apply', '-Json')
+    } finally { $fs.Dispose() }
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.in_use_count -ne 1) { throw ("expected in_use_count 1, got " + $obj.in_use_count) }
+    if ([int]$obj.candidate_count -ne 1) { throw ("expected candidate_count 1, got " + $obj.candidate_count) }
+    if ([int]$obj.deleted_count -ne 1) { throw ("expected deleted_count 1, got " + $obj.deleted_count) }
+    $byName = @{}
+    foreach ($it in @($obj.items)) { $byName[[string]$it.name] = $it }
+    if ([string]$byName['locked.tmp'].class -ne 'IN_USE_SKIPPED') { throw ('locked.tmp class should be IN_USE_SKIPPED, got ' + $byName['locked.tmp'].class) }
+    if ([string]$byName['locked.tmp'].reason -ne 'PROTECTED_IN_USE') { throw 'locked.tmp reason should be PROTECTED_IN_USE' }
+    if (-not (Test-Path -LiteralPath $lockedPath)) { throw 'locked.tmp disappeared' }
+    if ((Get-Content -LiteralPath $lockedPath -Raw) -notmatch 'LLLL') { throw 'locked.tmp content changed' }
+    if (Test-Path -LiteralPath (Join-Path $lk 'free.tmp')) { throw 'free.tmp was not recycled' }
+}
+
+Invoke-Stage -Name 'TempClean v0.5 IN_USE_SKIPPED whole folder (one locked child)' -Body {
+    $lk = Join-Path $stateDir 'tempclean-inuse-folder'
+    if (Test-Path -LiteralPath $lk) { Remove-Item -LiteralPath $lk -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Join-Path $lk 'old_pkg') | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $lk 'old_pkg\a.bin'), ('A' * 40), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $lk 'old_pkg\locked.bin'), ('B' * 40), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $lk 'other.tmp'), ('O' * 20), $ascii)
+    Get-ChildItem -LiteralPath $lk -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-5)
+        $_.CreationTime = (Get-Date).AddDays(-5)
+    }
+    (Get-Item -LiteralPath $lk).LastWriteTime = (Get-Date).AddDays(-5)
+    $lockedPath = Join-Path $lk 'old_pkg\locked.bin'
+    $fs = [System.IO.File]::Open($lockedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $lk, '-AuditDir', $auditDir, '-Apply', '-Json')
+    } finally { $fs.Dispose() }
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.in_use_count -ne 1) { throw ("expected in_use_count 1, got " + $obj.in_use_count) }
+    if ([int]$obj.candidate_count -ne 1) { throw ("expected candidate_count 1, got " + $obj.candidate_count) }
+    if ([int]$obj.deleted_count -ne 1) { throw ("expected deleted_count 1, got " + $obj.deleted_count) }
+    $byName = @{}
+    foreach ($it in @($obj.items)) { $byName[[string]$it.name] = $it }
+    if ([string]$byName['old_pkg'].class -ne 'IN_USE_SKIPPED') { throw ('old_pkg class should be IN_USE_SKIPPED, got ' + $byName['old_pkg'].class) }
+    if (-not (Test-Path -LiteralPath (Join-Path $lk 'old_pkg\a.bin'))) { throw 'whole folder was not kept: a.bin missing' }
+    if (-not (Test-Path -LiteralPath $lockedPath)) { throw 'whole folder was not kept: locked.bin missing' }
+    if (Test-Path -LiteralPath (Join-Path $lk 'other.tmp')) { throw 'other.tmp was not recycled' }
+}
+
+Invoke-Stage -Name 'TempClean v0.5 -IncludeSystemTemp non-admin skipped_requires_admin' -Body {
+    $tc = Join-Path $stateDir 'tempclean-sysadmin-fixture'
+    if (Test-Path -LiteralPath $tc) { Remove-Item -LiteralPath $tc -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Join-Path $tc 'old_misc') | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $tc 'old_misc\x.bin'), ('M' * 30), $ascii)
+    Get-ChildItem -LiteralPath $tc -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-5)
+        $_.CreationTime = (Get-Date).AddDays(-5)
+    }
+    (Get-Item -LiteralPath $tc).LastWriteTime = (Get-Date).AddDays(-5)
+    $prev = $env:WINSWEEP_SIMULATE_NONADMIN
+    $env:WINSWEEP_SIMULATE_NONADMIN = '1'
+    try {
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-IncludeSystemTemp', '-AuditDir', $auditDir, '-Json')
+        $obj = $t | ConvertFrom-Json
+        if ($obj.elevated -ne $false) { throw 'elevated should be false in non-admin simulation' }
+        if ($obj.include_system_temp -ne $true) { throw 'include_system_temp should be true' }
+        $sk = @($obj.skipped_requires_admin)
+        if ($sk.Count -ne 1) { throw ("expected 1 skipped_requires_admin root, got " + $sk.Count) }
+        if ([string]$sk[0] -notmatch '\\Temp$') { throw ('skipped root should be the Windows Temp root: ' + $sk[0]) }
+        if ($obj.dry_run -ne $true) { throw 'non-admin IncludeSystemTemp should stay dry-run' }
+        if ([int]$obj.candidate_count -lt 1) { throw 'fixture candidate missing while system temp is skipped' }
+        $t2 = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-IncludeSystemTemp', '-AuditDir', $auditDir)
+        Assert-Contains $t2 'SKIPPED_REQUIRES_ADMIN'
+        Assert-Contains $t2 '-Elevate'
+    } finally {
+        if ($null -eq $prev) { Remove-Item Env:WINSWEEP_SIMULATE_NONADMIN -ErrorAction SilentlyContinue }
+        else { $env:WINSWEEP_SIMULATE_NONADMIN = $prev }
+    }
+}
+
+Invoke-Stage -Name 'TempClean v0.5 hard whitelist (System32 refused, Windows Temp opt-in only)' -Body {
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $script = Join-Path $RepoDir 'win-sweep.ps1'
+    $sys32 = Join-Path $env:SystemRoot 'System32'
+    $r1 = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'TempClean', '-TempRoot', $sys32, '-Json')
+    Write-Host $r1.Text
+    if ($r1.ExitCode -eq 0) { throw 'TempClean allowed System32 as a root' }
+    if ($r1.Text -notmatch 'refusing protected system path') { throw 'System32 refusal message missing' }
+    $sysTemp = Join-Path $env:SystemRoot 'Temp'
+    $r2 = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'TempClean', '-TempRoot', $sysTemp, '-Json')
+    Write-Host $r2.Text
+    if ($r2.ExitCode -eq 0) { throw 'Windows Temp allowed without -IncludeSystemTemp' }
+    if ($r2.Text -notmatch 'IncludeSystemTemp') { throw 'Windows Temp opt-in refusal message missing' }
+}
+
+Invoke-Stage -Name 'TempClean v0.5 -Elevate on Administrator session (no relaunch)' -Body {
+    $isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) { Write-Host 'runner is not Administrator - skipping the -Elevate admin-path assertion'; return }
+    $tc = Join-Path $stateDir 'tempclean-elevate-fixture'
+    if (Test-Path -LiteralPath $tc) { Remove-Item -LiteralPath $tc -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Join-Path $tc 'old_misc') | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $tc 'old_misc\x.bin'), ('E' * 30), $ascii)
+    Get-ChildItem -LiteralPath $tc -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-5)
+        $_.CreationTime = (Get-Date).AddDays(-5)
+    }
+    (Get-Item -LiteralPath $tc).LastWriteTime = (Get-Date).AddDays(-5)
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'TempClean', '-TempRoot', $tc, '-Elevate', '-AuditDir', $auditDir, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ($obj.elevated -ne $true) { throw '-Elevate should report elevated=true on an Administrator session' }
+    if ([int]$obj.candidate_count -lt 1) { throw 'elevate fixture candidate missing' }
+}
+
+# -----------------------------------------------------------------------------
 # 2d. v0.4 Hygiene (Spotify prefs .bak+512, Brave Cache dirs, VS Temp cause)
 # -----------------------------------------------------------------------------
 Invoke-Stage -Name 'Build Hygiene fixture' -Body {
