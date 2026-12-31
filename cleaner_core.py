@@ -32,6 +32,7 @@ CLI examples
   python3 cleaner_core.py temp-clean --temp-root <dir> [--json]                # v0.4 TempClean plan (dry-run)
   python3 cleaner_core.py hygiene [--apply] [--emit-scheduled-task-script]     # v0.4 Spotify/Brave/VS Temp
   python3 cleaner_core.py repo-audit --documents-root <dir> --json             # v0.4 report-only duplicates
+  python3 cleaner_core.py work-sweep --work-root <dir> --json                    # v0.5 WorkSweep plan (dry-run)
 """
 from __future__ import annotations
 
@@ -2539,6 +2540,419 @@ def render_temp_clean_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 8b2. v0.5 WorkSweep (agent/project work folders: packages, render cache, test .exe)
+#      outputs/ and .git-repo source are NEVER touched; IN_USE_SKIPPED default ON.
+# ---------------------------------------------------------------------------
+
+DEFAULT_WORK_ROOT = r"C:\Users\kimwo\Documents\Codex"
+DEFAULT_WORK_MIN_AGE_DAYS = 7.0
+WORK_MIN_AGE_FLOOR_DAYS = 1.0
+WORK_TARGET_PRIORITY = ("PACKAGES", "TEST_EXE", "RENDER_CACHE")
+_WORK_TARGET_INDEX = {name: idx for idx, name in enumerate(WORK_TARGET_PRIORITY)}
+WORK_RENDER_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".pdf", ".svg")
+WORK_OUTPUT_SEGMENTS = ("outputs", "output")
+_WORK_WALK_PRUNE = ("outputs", "output", ".git", "node_modules", ".venv", "venv", "target", "__pycache__")
+_WORK_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WORK_SOURCE_RE = re.compile(r"(^|[-_. ])(source|original|input|raw|orig)([-_. ]|$)", re.IGNORECASE)
+_WORK_HARD_SYSTEM_SEGMENTS = ("windows", "program files", "program files (x86)", "programdata",
+                              "$recycle.bin", "system volume information")
+
+
+def clamp_work_min_age_days(value: float) -> float:
+    """WorkSweep never runs below the 1-day floor (same guard as win-sweep.ps1)."""
+    v = float(value)
+    return WORK_MIN_AGE_FLOOR_DAYS if v < WORK_MIN_AGE_FLOOR_DAYS else v
+
+
+def work_path_has_outputs(path: str) -> bool:
+    """True when ANY path segment is outputs/output (never touched)."""
+    segs = [s.lower() for s in re.split(r"[\\/]+", str(path or "")) if s]
+    return any(s in WORK_OUTPUT_SEGMENTS for s in segs)
+
+
+def is_work_source_name(name: str) -> bool:
+    """source.pdf / original.png / raw_01.jpg ... protected when -ProtectSourcePdf is ON."""
+    stem = os.path.splitext(os.path.basename(str(name or "")))[0]
+    return bool(_WORK_SOURCE_RE.search(stem))
+
+
+def _work_git_ancestor(start_dir: str, root: str) -> bool:
+    """True when start_dir or any parent up to root holds a .git entry."""
+    cur = os.path.abspath(start_dir)
+    stop = os.path.abspath(root)
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return True
+        if os.path.normcase(cur) == os.path.normcase(stop):
+            return False
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            return False
+        cur = parent
+
+
+def _measure_work_dir(path: str) -> dict:
+    """Total bytes/files/newest mtime + .win_sweep_hold for one folder candidate."""
+    total = 0
+    files = 0
+    newest = 0.0
+    has_hold = False
+    err = ""
+    try:
+        newest = os.stat(path).st_mtime
+    except OSError:
+        pass
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                subs = list(it)
+        except OSError as exc:
+            err = f"ENUMERATION_FAILED: {cur} ({exc.strerror or exc})"
+            break
+        for s in subs:
+            try:
+                if _is_reparse_or_link(s):
+                    continue
+                if s.is_dir(follow_symlinks=False):
+                    stack.append(s.path)
+                    continue
+                st = s.stat(follow_symlinks=False)
+            except OSError:
+                err = f"ENUMERATION_FAILED: {s.path}"
+                break
+            total += int(st.st_size)
+            files += 1
+            if st.st_mtime > newest:
+                newest = st.st_mtime
+            if s.name.lower() in HOLD_NAMES:
+                has_hold = True
+        if err:
+            break
+    return {"bytes": total, "files": files, "newest": newest, "has_hold": has_hold, "error": err}
+
+
+def _work_count_files(path: str) -> int:
+    """Count files under a folder; any unreadable folder counts as non-empty."""
+    count = 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            return 1
+        for e in entries:
+            try:
+                if _is_reparse_or_link(e):
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+                    continue
+                count += 1
+            except OSError:
+                return 1
+    return count
+
+
+def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AGE_DAYS,
+                    protect_source_pdf: bool = True, now: Optional[float] = None,
+                    in_use_probe: Optional[Callable[[str, bool], str]] = None) -> dict:
+    """Classify WorkSweep targets. Nothing is deleted here (dry-run plan).
+
+    Targets under every `work` folder: `work\\packages` (folder), old test `*.exe`
+    (TEST_EXE) and old render cache files `.png/.jpg/.pdf/...` (RENDER_CACHE).
+    Never touched: any `outputs`/`output` folder, any project under a `.git` root,
+    source-like names when protect_source_pdf is ON, and anything that fails the
+    v0.5 exclusive in-use probe (IN_USE_SKIPPED / PROTECTED_IN_USE)."""
+    requested = float(min_age_days)
+    effective = clamp_work_min_age_days(requested)
+    now_ts = time.time() if now is None else float(now)
+    root = os.path.abspath(work_root) if work_root else ""
+    if not root or not os.path.isdir(root):
+        raise ValueError(f"work root not found: {work_root}")
+    if work_path_has_outputs(root):
+        raise ValueError(f"refusing WorkSweep root inside outputs: {root}")
+    segs = [s for s in re.split(r"[\\/]+", root.lower()) if s]
+    if any(s in _WORK_HARD_SYSTEM_SEGMENTS for s in segs):
+        raise ValueError(f"refusing protected system path: {root}")
+
+    items: list[dict] = []
+    work_dirs: list[str] = []
+    git_protected: list[str] = []
+
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if _is_reparse_or_link(e):
+                    continue
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            nl = e.name.lower()
+            if nl == "work":
+                if _work_git_ancestor(cur, root):
+                    git_protected.append(e.path)
+                else:
+                    work_dirs.append(e.path)
+                continue
+            if nl in _WORK_WALK_PRUNE:
+                continue
+            stack.append(e.path)
+    work_dirs.sort(key=lambda p: p.lower())
+    git_protected.sort(key=lambda p: p.lower())
+
+    for wd in work_dirs:
+        try:
+            with os.scandir(wd) as it:
+                wd_entries = list(it)
+        except OSError:
+            wd_entries = []
+        for e in wd_entries:
+            try:
+                if _is_reparse_or_link(e) or not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if e.name.lower() != "packages":
+                continue
+            m = _measure_work_dir(e.path)
+            detail = ""
+            if m["has_hold"]:
+                cls = "PROTECTED_HOLD"
+            else:
+                detail = (in_use_probe(e.path, True) if in_use_probe is not None
+                          else probe_dir_in_use(e.path)) or ""
+                if not detail and m["error"]:
+                    detail = m["error"]
+                if detail:
+                    cls = IN_USE_SKIPPED
+                else:
+                    age_days = ((now_ts - m["newest"]) / 86400.0) if m["newest"] > 0 else 9999.0
+                    cls = "RECENT" if age_days < effective else "CANDIDATE"
+            newest = m["newest"]
+            age_days = round(max(0.0, (now_ts - newest) / 86400.0), 2) if newest > 0 else 9999.0
+            items.append({
+                "name": e.name, "path": e.path, "rel": os.path.relpath(e.path, root),
+                "kind": "dir", "target": "PACKAGES", "bytes": int(m["bytes"]),
+                "files": int(m["files"]), "age_days": age_days, "class": cls,
+                "reason": IN_USE_REASON if cls == IN_USE_SKIPPED else "",
+                "in_use_detail": detail, "work_dir": wd, "root": root, "status": "planned",
+            })
+            break
+
+        fstack = [wd]
+        while fstack:
+            cur = fstack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for e in entries:
+                try:
+                    if _is_reparse_or_link(e):
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        nl = e.name.lower()
+                        if nl in ("outputs", "output", ".git"):
+                            continue
+                        if cur == wd and nl == "packages":
+                            continue
+                        fstack.append(e.path)
+                        continue
+                    if not e.is_file(follow_symlinks=False):
+                        continue
+                    nl = e.name.lower()
+                    if nl.endswith(".exe"):
+                        target = "TEST_EXE"
+                    elif os.path.splitext(nl)[1] in WORK_RENDER_EXTS:
+                        target = "RENDER_CACHE"
+                    else:
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                age_days = round(max(0.0, (now_ts - st.st_mtime) / 86400.0), 2)
+                detail = ""
+                if target == "RENDER_CACHE" and protect_source_pdf and is_work_source_name(e.name):
+                    cls = "PROTECTED_SOURCE"
+                    reason = "PROTECTED_SOURCE_PDF"
+                else:
+                    detail = (in_use_probe(e.path, False) if in_use_probe is not None
+                              else probe_file_in_use(e.path)) or ""
+                    if detail:
+                        cls = IN_USE_SKIPPED
+                        reason = IN_USE_REASON
+                    elif age_days < effective:
+                        cls = "RECENT"
+                        reason = ""
+                    else:
+                        cls = "CANDIDATE"
+                        reason = ""
+                items.append({
+                    "name": e.name, "path": e.path, "rel": os.path.relpath(e.path, root),
+                    "kind": "file", "target": target, "bytes": int(st.st_size), "files": 1,
+                    "age_days": age_days, "class": cls, "reason": reason,
+                    "in_use_detail": detail, "work_dir": wd, "root": root, "status": "planned",
+                })
+
+    empty_date_folders: list[str] = []
+    try:
+        with os.scandir(root) as it:
+            top = list(it)
+    except OSError:
+        top = []
+    for e in top:
+        try:
+            if _is_reparse_or_link(e) or not e.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if not _WORK_DATE_DIR_RE.match(e.name):
+            continue
+        if _work_count_files(e.path) == 0:
+            empty_date_folders.append(e.path)
+    empty_date_folders.sort(key=lambda p: p.lower())
+
+    candidates = [i for i in items if i["class"] == "CANDIDATE"]
+    candidates.sort(key=lambda i: (_WORK_TARGET_INDEX.get(i["target"], 99), -int(i["bytes"]),
+                                   i["path"].lower()))
+    others = [i for i in items if i["class"] != "CANDIDATE"]
+    others.sort(key=lambda i: (-int(i["bytes"]), i["path"].lower()))
+    targets = []
+    for tname in WORK_TARGET_PRIORITY:
+        members = [c for c in candidates if c["target"] == tname]
+        if members:
+            targets.append({"target": tname, "count": len(members),
+                            "bytes": sum(int(c["bytes"]) for c in members)})
+    return {
+        "mode": "WorkSweep",
+        "work_root": root,
+        "min_age_days": effective,
+        "min_age_requested": requested,
+        "min_age_clamped": bool(effective != requested),
+        "protect_source_pdf": bool(protect_source_pdf),
+        "scanned_at": _dt.datetime.fromtimestamp(now_ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "items": candidates + others,
+        "candidates": candidates,
+        "targets": targets,
+        "candidate_count": len(candidates),
+        "candidate_bytes": sum(int(c["bytes"]) for c in candidates),
+        "protected_count": sum(1 for i in items if i["class"].startswith("PROTECTED")
+                               or i["class"] == IN_USE_SKIPPED),
+        "in_use_count": sum(1 for i in items if i["class"] == IN_USE_SKIPPED),
+        "git_protected": git_protected,
+        "empty_date_folders": empty_date_folders,
+        "dry_run": True, "applied": False, "permanent": False,
+        "deleted_count": 0, "deleted_bytes": 0, "locked_count": 0, "failed_count": 0,
+        "errors": [],
+        "note": "DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).",
+    }
+
+
+def execute_work_sweep(plan: dict, *, apply: bool = False, permanent: bool = False,
+                       recycle_fn: Optional[Callable[[str], None]] = None,
+                       delete_fn: Optional[Callable[[str], None]] = None) -> dict:
+    """Apply a WorkSweep plan (Recycle Bin only unless an explicit delete_fn is given)."""
+    result = json.loads(json.dumps(plan))
+    result["applied"] = False
+    result["dry_run"] = True
+    if not apply:
+        return result
+    if permanent and delete_fn is None:
+        raise ValueError("permanent WorkSweep needs an explicit delete_fn; default is the Recycle Bin")
+    root = result.get("work_root", "")
+    for c in result["candidates"]:
+        path = c["path"]
+        if not root or not _is_within(path, root) or work_path_has_outputs(path):
+            c["status"] = "refused"
+            result["errors"].append(f"REFUSED: {path}")
+            continue
+        if not os.path.lexists(path):
+            c["status"] = "missing"
+            continue
+        detail = probe_dir_in_use(path) if c.get("kind") == "dir" else probe_file_in_use(path)
+        if detail:
+            c["status"] = "in_use_skipped"
+            c["reason"] = IN_USE_REASON
+            c["in_use_detail"] = detail
+            result["in_use_count"] += 1
+            continue
+        try:
+            if permanent:
+                delete_fn(path)
+                c["status"] = "deleted_permanent"
+            else:
+                if recycle_fn is None:
+                    raise RuntimeError("NO_RECYCLE_HANDLER")
+                recycle_fn(path)
+                c["status"] = "recycled"
+            result["deleted_count"] += 1
+            result["deleted_bytes"] += int(c["bytes"])
+        except PermissionError as exc:
+            c["status"] = "locked"
+            c["reason"] = str(exc)
+            result["locked_count"] += 1
+            result["errors"].append(f"LOCKED: {path}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - isolate every item failure
+            c["status"] = "failed"
+            c["reason"] = str(exc)
+            result["failed_count"] += 1
+            result["errors"].append(f"FAILED: {path}: {exc}")
+    result["applied"] = True
+    result["dry_run"] = False
+    result["permanent"] = bool(permanent)
+    result["note"] = ("APPLIED - recycled safe candidates." if not permanent
+                      else "APPLIED - permanent delete of safe candidates.")
+    return result
+
+
+def render_work_sweep_report(result: dict) -> str:
+    label = "APPLY" if result.get("applied") else "DRY-RUN"
+    lines = [f"=== win-sweep WorkSweep ({label}) === root {result.get('work_root') or '-'} · "
+             f"min age {result.get('min_age_days', DEFAULT_WORK_MIN_AGE_DAYS):g}d · "
+             f"entries {len(result.get('items', []))} · candidates {result.get('candidate_count', 0)} "
+             f"({human_bytes(result.get('candidate_bytes', 0))}) · protected {result.get('protected_count', 0)} · "
+             f"in-use {result.get('in_use_count', 0)}"]
+    if result.get("min_age_clamped"):
+        lines.append(f"note: -WorkMinAgeDays clamped to {result['min_age_days']:g}d "
+                     f"(requested {result['min_age_requested']:g}d; floor 1d).")
+    if not result.get("applied"):
+        lines.append("DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).")
+    lines.append(f"ProtectSourcePdf: {'ON' if result.get('protect_source_pdf', True) else 'OFF'} "
+                 "(source/original/input/raw names are never candidates)")
+    for it in result.get("items", []):
+        extra = ""
+        if it.get("class") == IN_USE_SKIPPED and it.get("in_use_detail"):
+            extra += f" · {IN_USE_REASON}: {it['in_use_detail']}"
+        lines.append(f"  [{it['class']:22}] {it.get('rel', it['name'])} · {human_bytes(it['bytes'])} · "
+                     f"age {it.get('age_days', 0):.1f}d · target {it.get('target', 'OTHER')}{extra}")
+    if not result.get("items"):
+        lines.append("  (no WorkSweep targets found)")
+    for gp in result.get("git_protected", []):
+        lines.append(f"  [REPORT_ONLY: PROTECTED_GIT_REPO] {gp} - work folder under a .git root is never touched")
+    for ed in result.get("empty_date_folders", []):
+        lines.append(f"  [REPORT_ONLY: EMPTY_DATE_DIR] {ed} - empty date folder (nothing deleted)")
+    if result.get("applied"):
+        lines.append(f"APPLIED - recycled {result['deleted_count']} · {human_bytes(result['deleted_bytes'])} · "
+                     f"locked {result['locked_count']} · failed {result['failed_count']}")
+    for err in result.get("errors", []):
+        lines.append("  ! " + err)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # 8c. v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp)
 # ---------------------------------------------------------------------------
 
@@ -4005,6 +4419,20 @@ def _cmd_repo_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_work_sweep(args: argparse.Namespace) -> int:
+    try:
+        result = plan_work_sweep(args.work_root, min_age_days=args.min_age_days,
+                                 protect_source_pdf=bool(args.protect_source_pdf))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_work_sweep_report(result))
+    return 0
+
+
 def _cmd_agent_sessions(args: argparse.Namespace) -> int:
     providers = [p.strip().lower() for p in str(args.providers or "claude,codex").split(",") if p.strip()]
     try:
@@ -4131,6 +4559,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="path mentioned by a running process (marks ACTIVE_PROCESS)")
     tc.add_argument("--json", action="store_true")
     tc.set_defaults(func=_cmd_temp_clean)
+
+    ws = sub.add_parser("work-sweep", help="v0.5 WorkSweep plan (work\\packages, render cache, test .exe; dry-run)")
+    ws.add_argument("--work-root", default=DEFAULT_WORK_ROOT)
+    ws.add_argument("--min-age-days", type=float, default=DEFAULT_WORK_MIN_AGE_DAYS)
+    ws.add_argument("--no-protect-source-pdf", dest="protect_source_pdf", action="store_false", default=True)
+    ws.add_argument("--json", action="store_true")
+    ws.set_defaults(func=_cmd_work_sweep)
 
     hy = sub.add_parser("hygiene", help="v0.4 recurrence prevention (Spotify prefs / Brave Cache / VS Temp)")
     hy.add_argument("--spotify-prefs", default=None)
