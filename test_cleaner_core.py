@@ -2566,5 +2566,192 @@ class RepoAuditTests(TempCase):
         self.assertIn("win-sweep RepoAudit", buf2.getvalue())
 
 
+class WorkSweepTests(TempCase):
+    """v0.5 -Mode WorkSweep: work\\packages, render cache, test .exe; outputs/ and .git protected."""
+
+    def _build(self) -> str:
+        root = os.path.join(self.tmp, "Codex")
+        proj = os.path.join(root, "2026-11-13", "physics-paper")
+        w = os.path.join(proj, "work")
+        write_bytes(os.path.join(w, "packages", "pkg", "a.dll"), b"d" * 300)
+        write_bytes(os.path.join(w, "source.pdf"), b"s" * 200)
+        write_bytes(os.path.join(w, "question_render.pdf"), b"p" * 120)
+        write_bytes(os.path.join(w, "packed_01.png"), b"i" * 80)
+        write_bytes(os.path.join(w, "readability-check", "1392.exe"), b"e" * 60)
+        write_bytes(os.path.join(w, "work-check.exe"), b"e" * 50)
+        write_bytes(os.path.join(w, "notes.txt"), b"n" * 10)
+        write_bytes(os.path.join(proj, "outputs", "result.docx"), b"o" * 400)
+        write_bytes(os.path.join(w, "outputs", "keep.png"), b"k" * 70)
+        write_bytes(os.path.join(w, "fresh-check.exe"), b"f" * 20)
+        gp = os.path.join(root, "2026-08-31", "git-proj")
+        write_bytes(os.path.join(gp, ".git", "HEAD"), b"ref: refs/heads/main")
+        write_bytes(os.path.join(gp, "work", "packages", "x.dll"), b"g" * 90)
+        write_bytes(os.path.join(gp, "work", "old-render.png"), b"r" * 30)
+        os.makedirs(os.path.join(root, "2026-12-15"), exist_ok=True)
+        age_tree(root, 240)
+        _set_mtime(os.path.join(w, "fresh-check.exe"), time.time())
+        return root
+
+    def test_plan_targets_and_protections(self):
+        root = self._build()
+        plan = cc.plan_work_sweep(root)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["packages"]["target"], "PACKAGES")
+        self.assertEqual(by["packages"]["class"], "CANDIDATE")
+        self.assertEqual(by["packages"]["bytes"], 300)
+        self.assertEqual(by["packages"]["kind"], "dir")
+        self.assertEqual(by["question_render.pdf"]["target"], "RENDER_CACHE")
+        self.assertEqual(by["packed_01.png"]["target"], "RENDER_CACHE")
+        self.assertEqual(by["1392.exe"]["target"], "TEST_EXE")
+        self.assertEqual(by["work-check.exe"]["target"], "TEST_EXE")
+        self.assertEqual(by["source.pdf"]["class"], "PROTECTED_SOURCE")
+        self.assertEqual(by["source.pdf"]["reason"], "PROTECTED_SOURCE_PDF")
+        self.assertEqual(by["fresh-check.exe"]["class"], "RECENT")
+        self.assertNotIn("notes.txt", by)
+        self.assertEqual(plan["candidate_count"], 5)
+        self.assertEqual([t["target"] for t in plan["targets"]],
+                         ["PACKAGES", "TEST_EXE", "RENDER_CACHE"])
+        self.assertEqual(plan["protected_count"], 1)
+        self.assertEqual(plan["in_use_count"], 0)
+        names = [c["name"] for c in plan["candidates"]]
+        for blocked in ("source.pdf", "fresh-check.exe", "result.docx", "keep.png"):
+            self.assertNotIn(blocked, names)
+        self.assertTrue(plan["dry_run"])
+
+    def test_outputs_and_git_never_in_items(self):
+        root = self._build()
+        plan = cc.plan_work_sweep(root)
+        for it in plan["items"]:
+            self.assertNotIn("outputs", [s.lower() for s in it["rel"].replace("\\", "/").split("/")],
+                             it["rel"])
+            self.assertNotIn("git-proj", it["path"])
+        self.assertEqual(len(plan["git_protected"]), 1)
+        self.assertTrue(plan["git_protected"][0].endswith(os.path.join("git-proj", "work")))
+        self.assertTrue(os.path.isdir(os.path.join(root, "2026-08-31", "git-proj", "work", "packages")))
+
+    def test_empty_date_folder_is_report_only(self):
+        root = self._build()
+        plan = cc.plan_work_sweep(root)
+        self.assertEqual([os.path.basename(p) for p in plan["empty_date_folders"]], ["2026-12-15"])
+        self.assertFalse(any(i["name"] == "2026-12-15" for i in plan["items"]))
+
+    def test_min_age_floor_is_one_day(self):
+        root = self._build()
+        plan = cc.plan_work_sweep(root, min_age_days=0.1)
+        self.assertEqual(plan["min_age_days"], 1.0)
+        self.assertTrue(plan["min_age_clamped"])
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["fresh-check.exe"]["class"], "RECENT")
+        normal = cc.plan_work_sweep(root, min_age_days=7)
+        self.assertFalse(normal["min_age_clamped"])
+        self.assertEqual(normal["min_age_days"], 7.0)
+
+    def test_protect_source_pdf_off_and_name_rule(self):
+        root = self._build()
+        plan = cc.plan_work_sweep(root, protect_source_pdf=False)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["source.pdf"]["class"], "CANDIDATE")
+        self.assertEqual(by["source.pdf"]["target"], "RENDER_CACHE")
+        self.assertEqual(plan["candidate_count"], 6)
+        for good in ("source.pdf", "original.png", "raw_01.jpg", "input-scan.pdf", "orig.pdf"):
+            self.assertTrue(cc.is_work_source_name(good), good)
+        for bad in ("resource.pdf", "sources.png", "questions_render.pdf"):
+            self.assertFalse(cc.is_work_source_name(bad), bad)
+
+    def test_in_use_locked_file_and_folder_skip_whole(self):
+        root = self._build()
+
+        def probe(path: str, is_dir: bool) -> str:
+            if is_dir and path.endswith("packages"):
+                return "SHARING_VIOLATION 0x80070020: a.dll"
+            if path.endswith("packed_01.png"):
+                return "SHARING_VIOLATION 0x80070020"
+            return ""
+
+        plan = cc.plan_work_sweep(root, in_use_probe=probe)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["packages"]["class"], "IN_USE_SKIPPED")
+        self.assertEqual(by["packages"]["reason"], "PROTECTED_IN_USE")
+        self.assertEqual(by["packed_01.png"]["class"], "IN_USE_SKIPPED")
+        self.assertEqual(by["packed_01.png"]["reason"], "PROTECTED_IN_USE")
+        self.assertIn("PROTECTED_IN_USE", cc.render_work_sweep_report(plan))
+        self.assertEqual(plan["in_use_count"], 2)
+        self.assertEqual(plan["protected_count"], 3)
+        self.assertEqual(plan["candidate_count"], 3)
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+
+        def fake_recycle(p: str) -> None:
+            dest = os.path.join(bin_dir, os.path.basename(p) + "_" + str(len(os.listdir(bin_dir))))
+            shutil.move(p, dest)
+
+        res = cc.execute_work_sweep(plan, apply=True, recycle_fn=fake_recycle)
+        self.assertEqual(res["deleted_count"], 3)
+        w = os.path.join(root, "2026-11-13", "physics-paper", "work")
+        self.assertTrue(os.path.isdir(os.path.join(w, "packages")))
+        self.assertTrue(os.path.isfile(os.path.join(w, "packages", "pkg", "a.dll")))
+        self.assertTrue(os.path.isfile(os.path.join(w, "packed_01.png")))
+        self.assertFalse(os.path.exists(os.path.join(w, "question_render.pdf")))
+        self.assertFalse(os.path.exists(os.path.join(w, "work-check.exe")))
+
+    def test_apply_recycles_only_candidates_and_protects_outputs(self):
+        root = self._build()
+        plan = cc.plan_work_sweep(root)
+        dry = cc.execute_work_sweep(plan)
+        self.assertFalse(dry["applied"])
+        self.assertEqual(dry["deleted_count"], 0)
+        self.assertTrue(os.path.isfile(os.path.join(root, "2026-11-13", "physics-paper", "outputs", "result.docx")))
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+
+        def fake_recycle(p: str) -> None:
+            dest = os.path.join(bin_dir, os.path.basename(p) + "_" + str(len(os.listdir(bin_dir))))
+            shutil.move(p, dest)
+
+        res = cc.execute_work_sweep(plan, apply=True, recycle_fn=fake_recycle)
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["deleted_count"], 5)
+        w = os.path.join(root, "2026-11-13", "physics-paper", "work")
+        for gone in ("packages", "question_render.pdf", "packed_01.png", "work-check.exe",
+                     os.path.join("readability-check", "1392.exe")):
+            self.assertFalse(os.path.exists(os.path.join(w, gone)), gone)
+        for keep in ("source.pdf", "fresh-check.exe", "notes.txt", os.path.join("outputs", "keep.png")):
+            self.assertTrue(os.path.exists(os.path.join(w, keep)), keep)
+        self.assertTrue(os.path.isfile(os.path.join(root, "2026-11-13", "physics-paper", "outputs", "result.docx")))
+        gp = os.path.join(root, "2026-08-31", "git-proj", "work")
+        self.assertTrue(os.path.isfile(os.path.join(gp, "packages", "x.dll")))
+        self.assertTrue(os.path.isfile(os.path.join(gp, "old-render.png")))
+        self.assertTrue(os.path.isdir(os.path.join(root, "2026-12-15")))
+        text = cc.render_work_sweep_report(res)
+        self.assertIn("WorkSweep (APPLY)", text)
+        self.assertIn("REPORT_ONLY: PROTECTED_GIT_REPO", text)
+        self.assertIn("REPORT_ONLY: EMPTY_DATE_DIR", text)
+
+    def test_refuses_outputs_and_system_root(self):
+        root = self._build()
+        with self.assertRaises(ValueError):
+            cc.plan_work_sweep(os.path.join(root, "2026-11-13", "physics-paper", "outputs"))
+        sysdir = os.path.join(self.tmp, "Windows", "System32")
+        os.makedirs(sysdir, exist_ok=True)
+        with self.assertRaises(ValueError):
+            cc.plan_work_sweep(sysdir)
+
+    def test_cli_work_sweep_json_and_text(self):
+        root = self._build()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["work-sweep", "--work-root", root, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["mode"], "WorkSweep")
+        self.assertEqual(data["candidate_count"], 5)
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cc.main(["work-sweep", "--work-root", root])
+        self.assertEqual(rc2, 0)
+        self.assertIn("win-sweep WorkSweep (DRY-RUN)", buf2.getvalue())
+        self.assertIn("PROTECTED_SOURCE", buf2.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
