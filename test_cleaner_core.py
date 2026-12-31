@@ -1692,6 +1692,48 @@ class TempDryRunTests(TempCase):
         by = {i["name"]: i for i in r["items"]}
         self.assertEqual(by["old_dir"]["class"], "ACTIVE_LOCK")
 
+    def test_in_use_locked_file_is_in_use_skipped(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "locked.tmp"), b"l" * 10)
+        write_bytes(os.path.join(d, "free.tmp"), b"f" * 10)
+        self._touch(d, 72)
+
+        def probe(path: str, is_dir: bool) -> str:
+            return "SHARING_VIOLATION 0x80070020" if path.endswith("locked.tmp") else ""
+
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24, in_use_probe=probe)
+        by = {i["name"]: i for i in r["items"]}
+        self.assertEqual(by["locked.tmp"]["class"], "IN_USE_SKIPPED")
+        self.assertEqual(by["locked.tmp"]["reason"], "PROTECTED_IN_USE")
+        self.assertIn("SHARING_VIOLATION", by["locked.tmp"]["in_use_detail"])
+        self.assertEqual(by["free.tmp"]["class"], "CANDIDATE")
+        self.assertEqual(r["candidate_count"], 1)
+        self.assertEqual(r["in_use_count"], 1)
+        self.assertEqual(r["protected_count"], 1)
+        text = cc.render_temp_dryrun_report(r)
+        self.assertIn("[IN_USE_SKIPPED", text)
+        self.assertIn("PROTECTED_IN_USE", text)
+
+    def test_in_use_folder_with_one_locked_file_skips_whole_folder(self):
+        d = os.path.join(self.tmp, "troot")
+        write_bytes(os.path.join(d, "old_dir", "a.bin"), b"a" * 10)
+        write_bytes(os.path.join(d, "old_dir", "locked.bin"), b"b" * 10)
+        write_bytes(os.path.join(d, "other.tmp"), b"o" * 10)
+        self._touch(d, 72)
+
+        def probe(path: str, is_dir: bool) -> str:
+            if is_dir:
+                return "SHARING_VIOLATION 0x80070020: locked.bin" if path.endswith("old_dir") else ""
+            return ""
+
+        r = cc.analyze_temp_cleanup(d, min_age_hours=24, in_use_probe=probe)
+        by = {i["name"]: i for i in r["items"]}
+        self.assertEqual(by["old_dir"]["class"], "IN_USE_SKIPPED")
+        self.assertEqual(by["old_dir"]["reason"], "PROTECTED_IN_USE")
+        self.assertEqual(by["other.tmp"]["class"], "CANDIDATE")
+        self.assertEqual(r["candidate_count"], 1)
+        self.assertEqual(r["in_use_count"], 1)
+
     def test_nothing_deleted_and_render_has_dry_run(self):
         d = os.path.join(self.tmp, "troot")
         write_bytes(os.path.join(d, "old_dir", "x.bin"), b"x" * 10)
@@ -2148,6 +2190,72 @@ class TempCleanTests(TempCase):
         self.assertEqual(by["old_misc"]["class"], "ACTIVE_PROCESS")
         self.assertEqual(plan["active_count"], 1)
         self.assertEqual(plan["candidate_count"], 7)
+
+    def test_in_use_sharing_violation_skips_whole_folder_on_apply(self):
+        troot = self._build()
+
+        def probe(path: str, is_dir: bool) -> str:
+            if is_dir and path.endswith("old_misc"):
+                return "SHARING_VIOLATION 0x80070020: x.bin"
+            return ""
+
+        plan = cc.plan_temp_clean(troot, in_use_probe=probe)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["old_misc"]["class"], "IN_USE_SKIPPED")
+        self.assertEqual(by["old_misc"]["reason"], "PROTECTED_IN_USE")
+        self.assertEqual(plan["in_use_count"], 1)
+        self.assertEqual(plan["protected_count"], 9)
+        self.assertEqual(plan["candidate_count"], 7)
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        res = cc.execute_temp_clean(plan, apply=True,
+                                    recycle_fn=lambda p: shutil.move(p, os.path.join(bin_dir, os.path.basename(p))))
+        self.assertEqual(res["deleted_count"], 7)
+        self.assertTrue(os.path.isdir(os.path.join(troot, "old_misc")))
+        self.assertTrue(os.path.isfile(os.path.join(troot, "old_misc", "x.bin")))
+        self.assertIn("PROTECTED_IN_USE", cc.render_temp_clean_report(res))
+
+    def test_in_use_access_denied_file_is_skipped(self):
+        troot = self._build()
+
+        def probe(path: str, is_dir: bool) -> str:
+            return "ACCESS_DENIED" if path.endswith("addon.node") else ""
+
+        plan = cc.plan_temp_clean(troot, in_use_probe=probe)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["addon.node"]["class"], "IN_USE_SKIPPED")
+        self.assertEqual(by["addon.node"]["in_use_detail"], "ACCESS_DENIED")
+        self.assertEqual(plan["candidate_count"], 7)
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        res = cc.execute_temp_clean(plan, apply=True,
+                                    recycle_fn=lambda p: shutil.move(p, os.path.join(bin_dir, os.path.basename(p))))
+        self.assertEqual(res["deleted_count"], 7)
+        self.assertTrue(os.path.isfile(os.path.join(troot, "addon.node")))
+
+    def test_in_use_probe_default_on_treats_readonly_denied(self):
+        # Real default probe: a file the process cannot open read/write is skipped.
+        troot = self._build()
+        plan = cc.plan_temp_clean(troot)
+        self.assertEqual(plan["in_use_count"], 0)
+        self.assertEqual(plan["candidate_count"], 8)
+
+    def test_probe_helpers(self):
+        d = os.path.join(self.tmp, "probe_dir")
+        for i in range(4):
+            write_bytes(os.path.join(d, "f%d.txt" % i), b"x")
+        self.assertEqual(cc.IN_USE_PROBE_MAX_FILES, 2000)
+        self.assertEqual(cc.probe_dir_in_use(d, max_files=4), "")
+        self.assertIn("FILE_LIMIT_EXCEEDED", cc.probe_dir_in_use(d, max_files=3))
+        hit = cc.probe_dir_in_use(d, file_probe=lambda p: "SHARING_VIOLATION 0x80070020"
+                                  if p.endswith("f2.txt") else "")
+        self.assertIn("SHARING_VIOLATION", hit)
+        self.assertIn("f2.txt", hit)
+        self.assertIn("ENUMERATION_FAILED", cc.probe_dir_in_use(os.path.join(self.tmp, "nope")))
+        free = os.path.join(self.tmp, "probe_free.txt")
+        write_bytes(free, b"z")
+        self.assertEqual(cc.probe_file_in_use(free), "")
+        self.assertEqual(cc.probe_file_in_use(os.path.join(self.tmp, "missing.txt")), "")
 
     def test_min_age_floor_is_one_hour(self):
         troot = self._build()

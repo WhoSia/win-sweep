@@ -2123,13 +2123,87 @@ def render_archive_verify_report(result: dict) -> str:
     return "\n".join(lines)
 
 
+# --- v0.5 strict in-use probe (shared by TempDryRun and TempClean) --------
+# Default ON, no opt-out: a file held open (sharing violation) or denied and a
+# folder containing any such file are IN_USE_SKIPPED (PROTECTED_IN_USE) forever.
+# The probe only opens with a read/write flag - it never writes, never closes
+# another process's handle and never changes content, mtime or attributes.
+
+IN_USE_PROBE_MAX_FILES = 2000
+IN_USE_SKIPPED = "IN_USE_SKIPPED"
+IN_USE_REASON = "PROTECTED_IN_USE"
+
+
+def probe_file_in_use(path: str) -> str:
+    """Exclusive open probe for one file (v0.5 IN_USE_SKIPPED guard).
+
+    Returns '' when the file opens exclusively; otherwise a short detail
+    (SHARING_VIOLATION ... / ACCESS_DENIED / PROBE_ERROR ...). Any doubt is
+    answered conservatively: in use -> skip."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        return ""
+    except PermissionError as exc:
+        werr = getattr(exc, "winerror", None)
+        if werr == 32:
+            return "SHARING_VIOLATION 0x80070020"
+        if werr == 33:
+            return "SHARING_VIOLATION 0x80070021"
+        return "ACCESS_DENIED"
+    except OSError as exc:
+        return f"PROBE_ERROR: {exc.strerror or exc}"
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return ""
+
+
+def probe_dir_in_use(path: str, *, max_files: int = IN_USE_PROBE_MAX_FILES,
+                     file_probe: Optional[Callable[[str], str]] = None) -> str:
+    """Conservative folder probe: every file inside must open exclusively.
+
+    Returns '' only when the whole folder passed. Exceeding max_files or any
+    enumeration error is treated as in use (whole-folder IN_USE_SKIPPED)."""
+    probe = file_probe or probe_file_in_use
+    count = 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                subs = list(it)
+        except OSError as exc:
+            return f"ENUMERATION_FAILED: {cur} ({exc.strerror or exc})"
+        for s in subs:
+            try:
+                if _is_reparse_or_link(s):
+                    continue
+                if s.is_dir(follow_symlinks=False):
+                    stack.append(s.path)
+                    continue
+            except OSError:
+                return f"ENUMERATION_FAILED: {s.path}"
+            count += 1
+            if count > max_files:
+                return f"FILE_LIMIT_EXCEEDED: >{max_files} files"
+            detail = probe(s.path)
+            if detail:
+                return f"{detail}: {s.name}"
+    return ""
+
+
 # --- TempDryRun (safe Temp cleanup dry-run) -----------------------------
 
 def analyze_temp_cleanup(temp_root: str, *, min_age_hours: float = 24.0,
                          now: Optional[float] = None,
-                         lock_fresh_minutes: float = 60.0) -> dict:
+                         lock_fresh_minutes: float = 60.0,
+                         in_use_probe: Optional[Callable[[str, bool], str]] = None) -> dict:
     """Dry-run only: classify the top-level entries of a temp folder.
-    Nothing is ever deleted here. DiagOutputDir bypass sentinels are protected."""
+    Nothing is ever deleted here. DiagOutputDir bypass sentinels are protected.
+    v0.5: entries that fail the exclusive in-use probe are IN_USE_SKIPPED
+    (PROTECTED_IN_USE) - inject in_use_probe(path, is_dir) to test the parity."""
     now_ts = time.time() if now is None else float(now)
     root = os.path.abspath(temp_root) if temp_root else ""
     items: list[dict] = []
@@ -2148,7 +2222,8 @@ def analyze_temp_cleanup(temp_root: str, *, min_age_hours: float = 24.0,
             except OSError:
                 continue
             item = {"name": name, "path": entry.path, "kind": "dir" if is_dir else "file",
-                    "bytes": 0, "files": 0, "age_hours": 0.0, "class": "", "vs_installer_extract": False}
+                    "bytes": 0, "files": 0, "age_hours": 0.0, "class": "", "vs_installer_extract": False,
+                    "root": root, "in_use_detail": "", "reason": ""}
             if is_link:
                 item["class"] = "REPARSE_SKIPPED"
                 items.append(item)
@@ -2216,7 +2291,18 @@ def analyze_temp_cleanup(temp_root: str, *, min_age_hours: float = 24.0,
             elif item["age_hours"] < min_age_hours:
                 item["class"] = "RECENT"
             else:
-                item["class"] = "CANDIDATE"
+                if in_use_probe is not None:
+                    detail = in_use_probe(entry.path, is_dir) or ""
+                elif is_dir:
+                    detail = probe_dir_in_use(entry.path)
+                else:
+                    detail = probe_file_in_use(entry.path)
+                if detail:
+                    item["class"] = IN_USE_SKIPPED
+                    item["reason"] = IN_USE_REASON
+                    item["in_use_detail"] = detail
+                else:
+                    item["class"] = "CANDIDATE"
             items.append(item)
     candidates = [i for i in items if i["class"] == "CANDIDATE"]
     candidates.sort(key=lambda i: (-i["bytes"], i["name"]))
@@ -2228,7 +2314,9 @@ def analyze_temp_cleanup(temp_root: str, *, min_age_hours: float = 24.0,
         "items": candidates + others,
         "candidate_count": len(candidates),
         "candidate_bytes": sum(i["bytes"] for i in candidates),
-        "protected_count": sum(1 for i in items if i["class"].startswith("PROTECTED")),
+        "protected_count": sum(1 for i in items if i["class"].startswith("PROTECTED")
+                               or i["class"] == IN_USE_SKIPPED),
+        "in_use_count": sum(1 for i in items if i["class"] == IN_USE_SKIPPED),
         "read_only": True,
         "note": "DRY-RUN only - TempDryRun never deletes or moves anything.",
     }
@@ -2241,6 +2329,8 @@ def render_temp_dryrun_report(result: dict) -> str:
     lines.append("DRY-RUN - nothing will be deleted. Classify only; delete manually after review.")
     for it in result["items"]:
         extra = " (VS installer extraction folder)" if it.get("vs_installer_extract") else ""
+        if it.get("class") == IN_USE_SKIPPED and it.get("in_use_detail"):
+            extra += f" · {IN_USE_REASON}: {it['in_use_detail']}"
         lines.append(f"  [{it['class']:22}] {it['name']} · {human_bytes(it['bytes'])} · age {it['age_hours']:.1f}h · "
                      f"files {it['files']}{extra}")
     if not result["items"]:
@@ -2303,17 +2393,20 @@ def temp_clean_extra_protection(name: str) -> str:
 
 def plan_temp_clean(temp_root: str, *, min_age_hours: float = DEFAULT_TEMP_MIN_AGE_HOURS,
                     now: Optional[float] = None, lock_fresh_minutes: float = 60.0,
-                    active_paths: Optional[Iterable[str]] = None) -> dict:
+                    active_paths: Optional[Iterable[str]] = None,
+                    in_use_probe: Optional[Callable[[str, bool], str]] = None) -> dict:
     """Classify Temp entries for v0.4 TempClean. Nothing is deleted here.
 
     On top of the TempDryRun guards (DiagOutputDir bypass, hold, sensitive, fresh
-    lock, reparse) TempClean blocks claude/pickle temp items, SSH agent sockets,
-    socket files and auth/token/credential temp items, plus paths mentioned by a
-    running process command line (active_paths)."""
+    lock, reparse, v0.5 exclusive in-use probe -> IN_USE_SKIPPED) TempClean blocks
+    claude/pickle temp items, SSH agent sockets, socket files and
+    auth/token/credential temp items, plus paths mentioned by a running process
+    command line (active_paths)."""
     requested = float(min_age_hours)
     effective = clamp_temp_min_age_hours(requested)
     base = analyze_temp_cleanup(temp_root, min_age_hours=effective, now=now,
-                                lock_fresh_minutes=lock_fresh_minutes)
+                                lock_fresh_minutes=lock_fresh_minutes,
+                                in_use_probe=in_use_probe)
     active = [str(p).lower() for p in (active_paths or []) if str(p)]
     items = base["items"]
     for it in items:
@@ -2350,8 +2443,10 @@ def plan_temp_clean(temp_root: str, *, min_age_hours: float = DEFAULT_TEMP_MIN_A
         "targets": targets,
         "candidate_count": len(candidates),
         "candidate_bytes": sum(int(c["bytes"]) for c in candidates),
-        "protected_count": sum(1 for i in items if i["class"].startswith("PROTECTED")),
+        "protected_count": sum(1 for i in items if i["class"].startswith("PROTECTED")
+                               or i["class"] == IN_USE_SKIPPED),
         "active_count": sum(1 for i in items if i["class"] == "ACTIVE_PROCESS"),
+        "in_use_count": sum(1 for i in items if i["class"] == IN_USE_SKIPPED),
         "dry_run": True,
         "applied": False,
         "permanent": False,
@@ -2429,6 +2524,8 @@ def render_temp_clean_report(result: dict) -> str:
         lines.append("DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).")
     for it in result["items"]:
         extra = " (VS installer extraction folder)" if it.get("vs_installer_extract") else ""
+        if it.get("class") == IN_USE_SKIPPED and it.get("in_use_detail"):
+            extra += f" · {IN_USE_REASON}: {it['in_use_detail']}"
         lines.append(f"  [{it['class']:22}] {it['name']} · {human_bytes(it['bytes'])} · "
                      f"age {it['age_hours']:.1f}h · files {it['files']} · target {it.get('target', 'OTHER')}{extra}")
     if not result["items"]:
