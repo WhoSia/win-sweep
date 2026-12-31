@@ -841,6 +841,159 @@ Invoke-Stage -Name 'TempClean v0.5 -Elevate on Administrator session (no relaunc
 }
 
 # -----------------------------------------------------------------------------
+# 2c3. v0.5 WorkSweep (work\packages, render cache, test .exe; outputs/.git/IN_USE protected)
+# -----------------------------------------------------------------------------
+Invoke-Stage -Name 'Build WorkSweep fixture' -Body {
+    $ws = Join-Path $stateDir 'worksweep-fixture'
+    if (Test-Path -LiteralPath $ws) { Remove-Item -LiteralPath $ws -Recurse -Force }
+    $proj = Join-Path $ws '2026-11-13\physics-paper'
+    $w = Join-Path $proj 'work'
+    New-Item -ItemType Directory -Force -Path (Join-Path $w 'packages\pkg') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $w 'readability-check') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $proj 'outputs') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $w 'outputs') | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $w 'packages\pkg\a.dll'), ('d' * 300), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'source.pdf'), ('s' * 200), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'question_render.pdf'), ('p' * 120), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'packed_01.png'), ('i' * 80), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'locked_render.png'), ('l' * 90), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'readability-check\1392.exe'), ('e' * 60), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'work-check.exe'), ('e' * 50), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'fresh-check.exe'), ('f' * 20), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'notes.txt'), ('n' * 10), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $proj 'outputs\result.docx'), ('o' * 400), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'outputs\keep.png'), ('k' * 70), $ascii)
+    $gp = Join-Path $ws '2026-08-31\git-proj'
+    New-Item -ItemType Directory -Force -Path (Join-Path $gp '.git') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $gp 'work\packages') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $gp '.git\HEAD'), 'ref: refs/heads/main', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $gp 'work\packages\x.dll'), ('g' * 90), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $gp 'work\old-render.png'), ('r' * 30), $ascii)
+    $proj2 = Join-Path $ws '2026-09-19\docx-task'
+    New-Item -ItemType Directory -Force -Path (Join-Path $proj2 'work\packages') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $proj2 'work\packages\locked.dll'), ('L' * 100), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $proj2 'work\packages\other.dll'), ('O' * 100), $ascii)
+    New-Item -ItemType Directory -Force -Path (Join-Path $ws '2026-12-15') | Out-Null
+    Get-ChildItem -LiteralPath $ws -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-10)
+        $_.CreationTime = (Get-Date).AddDays(-10)
+    }
+    (Get-Item -LiteralPath $ws).LastWriteTime = (Get-Date).AddDays(-10)
+    (Get-Item -LiteralPath (Join-Path $w 'fresh-check.exe')).LastWriteTime = (Get-Date)
+    Write-Host "worksweep fixture: $ws"
+}
+
+Invoke-Stage -Name 'WorkSweep dry-run (-Json protections, IN_USE_SKIPPED)' -Body {
+    $ws = Join-Path $stateDir 'worksweep-fixture'
+    $w = Join-Path $ws '2026-11-13\physics-paper\work'
+    $lockedFile = Join-Path $w 'locked_render.png'
+    $lockedPkg = Join-Path $ws '2026-09-19\docx-task\work\packages\locked.dll'
+    $fs1 = [System.IO.File]::Open($lockedFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $fs2 = [System.IO.File]::Open($lockedPkg, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws, '-AuditDir', $auditDir, '-Json')
+        $dry = $t | ConvertFrom-Json
+        if ($dry.dry_run -ne $true -or $dry.applied -eq $true) { throw 'WorkSweep dry-run flags wrong' }
+        if ([int]$dry.candidate_count -ne 5) { throw ("expected 5 WorkSweep candidates, got " + $dry.candidate_count) }
+        if ([int]$dry.in_use_count -ne 2) { throw ("expected in_use_count 2, got " + $dry.in_use_count) }
+        if ([int]$dry.protected_count -ne 3) { throw ("expected protected_count 3, got " + $dry.protected_count) }
+        $byName = @{}
+        foreach ($it in @($dry.items)) { $byName[[string]$it.name] = $it }
+        if ([string]$byName['source.pdf'].class -ne 'PROTECTED_SOURCE') { throw 'source.pdf should be PROTECTED_SOURCE' }
+        if ([string]$byName['source.pdf'].reason -ne 'PROTECTED_SOURCE_PDF') { throw 'source.pdf reason wrong' }
+        if ([string]$byName['fresh-check.exe'].class -ne 'RECENT') { throw 'fresh-check.exe should be RECENT' }
+        if ([string]$byName['locked_render.png'].class -ne 'IN_USE_SKIPPED') { throw 'locked_render.png should be IN_USE_SKIPPED' }
+        if ([string]$byName['locked_render.png'].reason -ne 'PROTECTED_IN_USE') { throw 'locked_render.png reason wrong' }
+        if ([string]$byName['question_render.pdf'].target -ne 'RENDER_CACHE') { throw 'question_render.pdf target wrong' }
+        if ([string]$byName['1392.exe'].target -ne 'TEST_EXE') { throw '1392.exe target wrong' }
+        $pkg1 = @($dry.items | Where-Object { $_.path -like '*physics-paper\work\packages' })
+        if ($pkg1.Count -ne 1 -or [string]$pkg1[0].class -ne 'CANDIDATE' -or [string]$pkg1[0].target -ne 'PACKAGES') { throw 'physics-paper work\packages should be a PACKAGES candidate' }
+        $pkg2 = @($dry.items | Where-Object { $_.path -like '*docx-task\work\packages' })
+        if ($pkg2.Count -ne 1 -or [string]$pkg2[0].class -ne 'IN_USE_SKIPPED') { throw 'docx-task work\packages should be IN_USE_SKIPPED (whole folder)' }
+        foreach ($it in @($dry.items)) {
+            if ([string]$it.path -match '\\outputs\\') { throw ('outputs leaked into WorkSweep items: ' + $it.path) }
+            if ([string]$it.path -match 'git-proj') { throw ('git repo work leaked into WorkSweep items: ' + $it.path) }
+        }
+        if (@($dry.git_protected).Count -ne 1) { throw ("expected 1 git_protected work dir, got " + @($dry.git_protected).Count) }
+        if (@($dry.git_protected)[0] -notmatch 'git-proj\\work$') { throw 'git_protected path wrong' }
+        if (@($dry.empty_date_folders).Count -ne 1) { throw 'expected 1 empty date folder reported' }
+        if (@($dry.empty_date_folders)[0] -notmatch '2026-12-15$') { throw 'empty date folder path wrong' }
+        if ([string](@($dry.targets)[0].target) -ne 'PACKAGES') { throw 'WorkSweep target order should start with PACKAGES' }
+        if (-not (Test-Path -LiteralPath (Join-Path $w 'packages'))) { throw 'dry-run deleted work\packages' }
+        if (-not (Test-Path -LiteralPath (Join-Path $ws '2026-11-13\physics-paper\outputs\result.docx'))) { throw 'dry-run touched outputs' }
+        $t2 = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws, '-AuditDir', $auditDir)
+        Assert-Contains $t2 'win-sweep WorkSweep (DRY-RUN)'
+        Assert-Contains $t2 'PROTECTED_SOURCE'
+        Assert-Contains $t2 'IN_USE_SKIPPED'
+        Assert-Contains $t2 'PROTECTED_IN_USE'
+        Assert-Contains $t2 'ProtectSourcePdf: ON'
+        Assert-Contains $t2 'REPORT_ONLY: PROTECTED_GIT_REPO'
+        Assert-Contains $t2 'REPORT_ONLY: EMPTY_DATE_DIR'
+    } finally { $fs1.Dispose(); $fs2.Dispose() }
+}
+
+Invoke-Stage -Name 'WorkSweep guards (1-day floor, outputs/system root refused, ProtectSourcePdf off)' -Body {
+    $ws = Join-Path $stateDir 'worksweep-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws, '-WorkMinAgeDays', '0', '-AuditDir', $auditDir, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([double]$obj.min_age_days -ne 1) { throw ("expected min_age_days 1, got " + $obj.min_age_days) }
+    if ($obj.min_age_clamped -ne $true) { throw 'min_age_clamped should be true' }
+    $t2 = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws, '-ProtectSourcePdf:$false', '-AuditDir', $auditDir, '-Json')
+    $obj2 = $t2 | ConvertFrom-Json
+    $src = @($obj2.items | Where-Object { $_.name -eq 'source.pdf' })
+    if ($src.Count -ne 1 -or [string]$src[0].class -ne 'CANDIDATE') { throw 'ProtectSourcePdf:$false should make source.pdf a candidate' }
+    if ([int]$obj2.candidate_count -ne 6) { throw ("expected 6 candidates with ProtectSourcePdf off, got " + $obj2.candidate_count) }
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $script = Join-Path $RepoDir 'win-sweep.ps1'
+    $outRoot = Join-Path $ws '2026-11-13\physics-paper\outputs'
+    $r1 = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'WorkSweep', '-WorkRoot', $outRoot, '-Json')
+    Write-Host $r1.Text
+    if ($r1.ExitCode -eq 0) { throw 'WorkSweep allowed an outputs folder as root' }
+    if ($r1.Text -notmatch 'refusing WorkSweep root inside outputs') { throw 'outputs root refusal message missing' }
+    $r2 = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'WorkSweep', '-WorkRoot', (Join-Path $env:SystemRoot 'System32'), '-Json')
+    Write-Host $r2.Text
+    if ($r2.ExitCode -eq 0) { throw 'WorkSweep allowed System32 as root' }
+    if ($r2.Text -notmatch 'refusing protected system path') { throw 'system root refusal message missing' }
+    $r3 = Invoke-NativeCapture -Exe $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'WorkSweep', '-WorkRoot', $ws, '-Permanent')
+    if ($r3.ExitCode -eq 0) { throw 'WorkSweep -Permanent without -Apply -Force should fail' }
+    if ($r3.Text -notmatch 'Permanent delete requires both -Apply and -Force') { throw 'WorkSweep permanent guard message missing' }
+}
+
+Invoke-Stage -Name 'WorkSweep -Apply (Recycle Bin; outputs, source.pdf, IN_USE survive)' -Body {
+    $ws = Join-Path $stateDir 'worksweep-fixture'
+    $w = Join-Path $ws '2026-11-13\physics-paper\work'
+    $lockedFile = Join-Path $w 'locked_render.png'
+    $lockedPkg = Join-Path $ws '2026-09-19\docx-task\work\packages\locked.dll'
+    $fs1 = [System.IO.File]::Open($lockedFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $fs2 = [System.IO.File]::Open($lockedPkg, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $t = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws, '-AuditDir', $auditDir, '-Apply', '-Json')
+    } finally { $fs1.Dispose(); $fs2.Dispose() }
+    $obj = $t | ConvertFrom-Json
+    if ($obj.applied -ne $true) { throw 'WorkSweep apply JSON not applied' }
+    if ([int]$obj.deleted_count -ne 5) { throw ("expected deleted_count 5, got " + $obj.deleted_count) }
+    if ([int]$obj.in_use_count -ne 2) { throw ("expected in_use_count 2, got " + $obj.in_use_count) }
+    if ([int]$obj.locked_count -ne 0 -or [int]$obj.failed_count -ne 0) { throw ("locked/failed not zero: " + $obj.locked_count + '/' + $obj.failed_count) }
+    foreach ($rel in @('work\packages', 'work\question_render.pdf', 'work\packed_01.png',
+                       'work\readability-check\1392.exe', 'work\work-check.exe')) {
+        if (Test-Path -LiteralPath (Join-Path $ws ('2026-11-13\physics-paper\' + $rel))) { throw ("candidate still exists after apply: " + $rel) }
+    }
+    foreach ($rel in @('2026-11-13\physics-paper\outputs\result.docx', '2026-11-13\physics-paper\work\source.pdf',
+                       '2026-11-13\physics-paper\work\locked_render.png', '2026-11-13\physics-paper\work\fresh-check.exe',
+                       '2026-11-13\physics-paper\work\notes.txt', '2026-11-13\physics-paper\work\outputs\keep.png',
+                       '2026-09-19\docx-task\work\packages\locked.dll', '2026-09-19\docx-task\work\packages\other.dll',
+                       '2026-08-31\git-proj\work\packages\x.dll', '2026-08-31\git-proj\work\old-render.png',
+                       '2026-12-15')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $ws $rel))) { throw ("protected item disappeared: " + $rel) }
+    }
+    $audit = Join-Path $auditDir ('audit-' + (Get-Date -Format 'yyyy-MM-dd') + '.jsonl')
+    if (-not (Test-Path -LiteralPath $audit)) { throw 'audit jsonl missing after WorkSweep' }
+    $auditText = Get-Content -LiteralPath $audit -Raw
+    if ($auditText -notmatch '"action":"worksweep"') { throw 'worksweep audit entry missing' }
+}
+
+# -----------------------------------------------------------------------------
 # 2d. v0.4 Hygiene (Spotify prefs .bak+512, Brave Cache dirs, VS Temp cause)
 # -----------------------------------------------------------------------------
 Invoke-Stage -Name 'Build Hygiene fixture' -Body {
