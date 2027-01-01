@@ -2568,6 +2568,11 @@ _WORK_TARGET_INDEX = {name: idx for idx, name in enumerate(WORK_TARGET_PRIORITY)
 WORK_RENDER_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".pdf", ".svg")
 WORK_OUTPUT_SEGMENTS = ("outputs", "output")
 _WORK_WALK_PRUNE = ("outputs", "output", ".git", "node_modules", ".venv", "venv", "target", "__pycache__")
+# Data/asset folders inside a work tree: real source material, never RENDER_CACHE or
+# TEST_EXE candidates (work/acquire, work/examples, work/movies). Applied in the
+# work-tree file walk only - the root walk keeps descending into folders with
+# these names so a project stored under e.g. examples/ still gets its work/ found.
+_WORK_DATA_DIRS = ("acquire", "examples", "movies")
 _WORK_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WORK_SOURCE_RE = re.compile(r"(^|[-_. ])(source|original|input|raw|orig)([-_. ]|$)", re.IGNORECASE)
 _WORK_HARD_SYSTEM_SEGMENTS = ("windows", "program files", "program files (x86)", "programdata",
@@ -2784,7 +2789,7 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
                         # never walk dependency/build dirs inside a work tree
                         # (node_modules, .venv, target, __pycache__ ...) - same
                         # prune list as the root walk; outputs/.git stay blocked
-                        if nl in _WORK_WALK_PRUNE:
+                        if nl in _WORK_WALK_PRUNE or nl in _WORK_DATA_DIRS:
                             continue
                         if cur == wd and nl == "packages":
                             continue
