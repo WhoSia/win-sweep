@@ -3678,6 +3678,20 @@ function Invoke-WorkSweep {
         if (([string]$o.class).StartsWith('PROTECTED') -or ([string]$o.class) -eq 'IN_USE_SKIPPED') { $protCount++ }
         if ([string]$o.class -eq 'IN_USE_SKIPPED') { $inUseCount++ }
     }
+    # v0.6: a WorkRoot inside a cloud-synced folder gets a READ-ONLY SYNC_FOLDER_WARNING list
+    # (.git / target / node_modules / .venv under the synced folder). Never a candidate.
+    $syncRoot = ''
+    $syncMarker = ''
+    $syncWarnArr = @()
+    $syncInfo = Find-WorkSyncRoot -Path $rootFull
+    if ($null -ne $syncInfo) {
+        $syncRoot = [string]$syncInfo.root
+        $syncMarker = [string]$syncInfo.marker
+        $syncWarnArr = @(Get-WorkSyncWarnings -SyncRoot $syncRoot -Marker $syncMarker)
+    }
+    $syncWarnCount = $syncWarnArr.Count
+    $syncWarnBytes = [long]0
+    foreach ($sw in $syncWarnArr) { $syncWarnBytes += [long]$sw.bytes }
     $noteTxt = 'DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).'
     $result = [pscustomobject]@{
         mode = 'WorkSweep'; work_root = $rootFull
@@ -3689,6 +3703,8 @@ function Invoke-WorkSweep {
         candidate_count = $candArr.Count; candidate_bytes = $candBytes
         protected_count = $protCount; in_use_count = $inUseCount
         git_protected = @($gitSorted); empty_date_folders = @($emptySorted)
+        sync_root = $syncRoot; sync_marker = $syncMarker; sync_warnings = @($syncWarnArr)
+        sync_warning_count = [int]$syncWarnCount; sync_warning_bytes = [long]$syncWarnBytes
         deleted_count = 0; deleted_bytes = [long]0; locked_count = 0; failed_count = 0
         errors = @(); note = $noteTxt
     }
@@ -3762,6 +3778,12 @@ function Invoke-WorkSweep {
     if (@($result.items).Count -eq 0) { $lines.Add('  (no WorkSweep targets found)') }
     foreach ($gp in @($result.git_protected)) { $lines.Add(('  [REPORT_ONLY: PROTECTED_GIT_REPO] {0} - work folder under a .git root is never touched' -f [string]$gp)) }
     foreach ($ed in @($result.empty_date_folders)) { $lines.Add(('  [REPORT_ONLY: EMPTY_DATE_DIR] {0} - empty date folder (nothing deleted)' -f [string]$ed)) }
+    if (-not [string]::IsNullOrEmpty([string]$result.sync_root)) {
+        $lines.Add(('  [SYNC_FOLDER] {0} ({1}) is cloud-synced - {2} build cache dir(s) {3} (REPORT ONLY, never deleted)' -f [string]$result.sync_root, [string]$result.sync_marker, [int]$result.sync_warning_count, (Format-ByteSize ([long]$result.sync_warning_bytes))))
+        foreach ($sw in @($result.sync_warnings)) {
+            $lines.Add(('  [REPORT_ONLY: SYNC_FOLDER_WARNING] {0} · {1} · {2} · {3} - {4}' -f [string]$sw.rel, (Format-ByteSize ([long]$sw.bytes)), [string]$sw.kind, [string]$sw.severity, [string]$sw.advice))
+        }
+    }
     if (-not $isDry) { $lines.Add(('APPLIED - recycled {0} · {1} · locked {2} · failed {3}' -f [int]$result.deleted_count, (Format-ByteSize ([long]$result.deleted_bytes)), [int]$result.locked_count, [int]$result.failed_count)) }
     foreach ($e in @($result.errors)) { $lines.Add('  ! ' + [string]$e) }
     $lines.Add('Audit log: ' + $AuditDir)
