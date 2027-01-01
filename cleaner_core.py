@@ -2681,14 +2681,20 @@ def _work_count_files(path: str) -> int:
 
 def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AGE_DAYS,
                     protect_source_pdf: bool = True, now: Optional[float] = None,
-                    in_use_probe: Optional[Callable[[str, bool], str]] = None) -> dict:
+                    in_use_probe: Optional[Callable[[str, bool], str]] = None,
+                    sync_audit: bool = True) -> dict:
     """Classify WorkSweep targets. Nothing is deleted here (dry-run plan).
 
     Targets under every `work` folder: `work\\packages` (folder), old test `*.exe`
     (TEST_EXE) and old render cache files `.png/.jpg/.pdf/...` (RENDER_CACHE).
     Never touched: any `outputs`/`output` folder, any project under a `.git` root,
     source-like names when protect_source_pdf is ON, and anything that fails the
-    v0.5 exclusive in-use probe (IN_USE_SKIPPED / PROTECTED_IN_USE)."""
+    v0.5 exclusive in-use probe (IN_USE_SKIPPED / PROTECTED_IN_USE).
+
+    When the root sits inside a cloud-synced folder (Documents, OneDrive, Dropbox,
+    Google Drive, iCloud Drive) and sync_audit is ON, the synced folder is walked
+    read-only for .git / target / node_modules / .venv. Those entries are
+    report-only SYNC_FOLDER_WARNING items (never candidates, never deleted)."""
     requested = float(min_age_days)
     effective = clamp_work_min_age_days(requested)
     now_ts = time.time() if now is None else float(now)
@@ -2700,6 +2706,12 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
     segs = [s for s in re.split(r"[\\/]+", root.lower()) if s]
     if any(s in _WORK_HARD_SYSTEM_SEGMENTS for s in segs):
         raise ValueError(f"refusing protected system path: {root}")
+
+    sync_root, sync_marker = find_sync_root(root) if sync_audit else ("", "")
+    sync_warnings: list[dict] = []
+    sync_count, sync_bytes = 0, 0
+    if sync_root:
+        sync_warnings, sync_count, sync_bytes = detect_sync_folder_warnings(sync_root, marker=sync_marker)
 
     items: list[dict] = []
     work_dirs: list[str] = []
@@ -2879,6 +2891,12 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
         "in_use_count": sum(1 for i in items if i["class"] == IN_USE_SKIPPED),
         "git_protected": git_protected,
         "empty_date_folders": empty_date_folders,
+        "sync_audit": bool(sync_audit),
+        "sync_root": sync_root,
+        "sync_marker": sync_marker,
+        "sync_warnings": sync_warnings,
+        "sync_warning_count": sync_count,
+        "sync_warning_bytes": sync_bytes,
         "dry_run": True, "applied": False, "permanent": False,
         "deleted_count": 0, "deleted_bytes": 0, "locked_count": 0, "failed_count": 0,
         "errors": [],
@@ -2969,6 +2987,13 @@ def render_work_sweep_report(result: dict) -> str:
         lines.append(f"  [REPORT_ONLY: PROTECTED_GIT_REPO] {gp} - work folder under a .git root is never touched")
     for ed in result.get("empty_date_folders", []):
         lines.append(f"  [REPORT_ONLY: EMPTY_DATE_DIR] {ed} - empty date folder (nothing deleted)")
+    if result.get("sync_root"):
+        lines.append(f"  [SYNC_FOLDER] {result['sync_root']} ({result.get('sync_marker', '')}) is cloud-synced - "
+                     f"{result.get('sync_warning_count', 0)} build cache dir(s) "
+                     f"{human_bytes(result.get('sync_warning_bytes', 0))} (REPORT ONLY, never deleted)")
+        for w in result.get("sync_warnings", []):
+            lines.append(f"  [REPORT_ONLY: SYNC_FOLDER_WARNING] {w['rel']} · {human_bytes(w['bytes'])} · "
+                         f"{w['kind']} · {w['severity']} - {w['advice']}")
     if result.get("applied"):
         lines.append(f"APPLIED - recycled {result['deleted_count']} · {human_bytes(result['deleted_bytes'])} · "
                      f"locked {result['locked_count']} · failed {result['failed_count']}")
@@ -4711,7 +4736,8 @@ def _cmd_repo_audit(args: argparse.Namespace) -> int:
 def _cmd_work_sweep(args: argparse.Namespace) -> int:
     try:
         result = plan_work_sweep(args.work_root, min_age_days=args.min_age_days,
-                                 protect_source_pdf=bool(args.protect_source_pdf))
+                                 protect_source_pdf=bool(args.protect_source_pdf),
+                                 sync_audit=not bool(args.no_sync_audit))
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -4863,6 +4889,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ws.add_argument("--work-root", default=DEFAULT_WORK_ROOT)
     ws.add_argument("--min-age-days", type=float, default=DEFAULT_WORK_MIN_AGE_DAYS)
     ws.add_argument("--no-protect-source-pdf", dest="protect_source_pdf", action="store_false", default=True)
+    ws.add_argument("--no-sync-audit", dest="no_sync_audit", action="store_true",
+                    help="skip the read-only cloud-synced folder warning walk entirely")
     ws.add_argument("--json", action="store_true")
     ws.set_defaults(func=_cmd_work_sweep)
 
