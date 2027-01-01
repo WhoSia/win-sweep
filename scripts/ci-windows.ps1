@@ -1426,6 +1426,102 @@ Invoke-Stage -Name 'RepoAudit (text)' -Body {
 }
 
 # -----------------------------------------------------------------------------
+# 2f. v0.6 VenvAudit (read-only .venv inventory) + SYNC_FOLDER_WARNING (report only)
+# -----------------------------------------------------------------------------
+Invoke-Stage -Name 'Build VenvAudit fixture' -Body {
+    $venvFx = Join-Path $stateDir 'venv-fixture'
+    if (Test-Path -LiteralPath $venvFx) { Remove-Item -LiteralPath $venvFx -Recurse -Force }
+    $ascii = [System.Text.Encoding]::ASCII
+    $a = Join-Path $venvFx 'projA\.venv'
+    New-Item -ItemType Directory -Force -Path (Join-Path $a 'Scripts') | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $a 'Scripts\python.exe'), (New-Object byte[] 512))
+    [System.IO.File]::WriteAllText((Join-Path $a 'pyvenv.cfg'), "home = C:\Python312`nversion = 3.12.10`n", $ascii)
+    New-Item -ItemType Directory -Force -Path (Join-Path $a 'Lib\site-packages\numpy-2.0.0.dist-info') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $a 'Lib\site-packages\chess') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $a 'Lib\site-packages\numpy-2.0.0.dist-info\METADATA'), ('n' * 100), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $a 'Lib\site-packages\chess\__init__.py'), ('c' * 50), $ascii)
+    $b = Join-Path $venvFx 'projB\.venv'
+    New-Item -ItemType Directory -Force -Path (Join-Path $b 'Scripts') | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $b 'Scripts\python.exe'), (New-Object byte[] 256))
+    [System.IO.File]::WriteAllText((Join-Path $b 'pyvenv.cfg'), "home = C:\Python311`nversion_info = 3.11.9.final.0`n", $ascii)
+    New-Item -ItemType Directory -Force -Path (Join-Path $b 'Lib\site-packages\python_chess-1.11.2.dist-info') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $b 'Lib\site-packages\PIL') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $b 'Lib\site-packages\python_chess-1.11.2.dist-info\METADATA'), ('c' * 100), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $b 'Lib\site-packages\PIL\__init__.py'), ('p' * 100), $ascii)
+    Write-Host "venvaudit fixture: $venvFx"
+}
+
+Invoke-Stage -Name 'VenvAudit (-Json, read-only)' -Body {
+    $venvFx = Join-Path $stateDir 'venv-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'VenvAudit', '-VenvRoots', $venvFx, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([string]$obj.mode -ne 'VenvAudit' -or $obj.read_only -ne $true) { throw 'VenvAudit mode/read_only wrong' }
+    if ([int]$obj.count -ne 2) { throw ("expected 2 venvs, got " + $obj.count) }
+    $a = @($obj.venvs | Where-Object { [string]$_.python_version -eq '3.12.10' })[0]
+    $b = @($obj.venvs | Where-Object { [string]$_.python_version -eq '3.11.9' })[0]
+    if ($null -eq $a -or $null -eq $b) { throw 'pyvenv.cfg versions wrong (expected 3.12.10 and 3.11.9)' }
+    if (@($a.packages) -notcontains 'numpy' -or @($a.packages) -notcontains 'chess') { throw ('projA packages wrong: ' + (@($a.packages) -join ',')) }
+    if (@($b.packages) -notcontains 'chess' -or @($b.packages) -notcontains 'PIL') { throw ('projB packages wrong: ' + (@($b.packages) -join ',')) }
+    if ([long]$obj.total_bytes -le 0 -or [long]$obj.total_bytes -ne ([long]$a.bytes + [long]$b.bytes)) { throw 'total_bytes wrong' }
+    $dup = @($obj.duplicates | Where-Object { [string]$_.package -eq 'chess' })
+    if ($dup.Count -ne 1 -or [int]$dup[0].count -ne 2) { throw 'duplicate chess warning missing' }
+    if (-not (Test-Path -LiteralPath (Join-Path $venvFx 'projA\.venv\Scripts\python.exe'))) { throw 'VenvAudit touched a venv' }
+    Write-Host ("venvaudit count={0} total_bytes={1} duplicates={2}" -f $obj.count, $obj.total_bytes, @($obj.duplicates).Count)
+}
+
+Invoke-Stage -Name 'VenvAudit (text)' -Body {
+    $venvFx = Join-Path $stateDir 'venv-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'VenvAudit', '-VenvRoots', $venvFx)
+    Assert-Contains $t 'win-sweep VenvAudit (READ-ONLY)'
+    Assert-Contains $t 'READ-ONLY - nothing was created, moved or deleted.'
+    Assert-Contains $t 'py 3.12.10'
+    Assert-Contains $t 'DUPLICATE chess: installed in 2 venvs'
+}
+
+Invoke-Stage -Name 'Build sync-folder fixture' -Body {
+    $syncDocs = Join-Path $stateDir 'Documents'
+    if (Test-Path -LiteralPath $syncDocs) { Remove-Item -LiteralPath $syncDocs -Recurse -Force }
+    $ascii = [System.Text.Encoding]::ASCII
+    $proj = Join-Path $syncDocs 'PolyWDL_DATA\PolyWDL'
+    New-Item -ItemType Directory -Force -Path (Join-Path $proj 'target\release') | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $proj 'target\release\polywdl.exe'), (New-Object byte[] 5000))
+    New-Item -ItemType Directory -Force -Path (Join-Path $proj '.git') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $proj '.git\HEAD'), 'ref: refs/heads/main', $ascii)
+    New-Item -ItemType Directory -Force -Path (Join-Path $syncDocs 'webapp\node_modules\pkg') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $syncDocs 'webapp\node_modules\pkg\index.js'), ('n' * 300), $ascii)
+    $w = Join-Path $syncDocs 'Codex\2026-11-13\physics-paper\work'
+    New-Item -ItemType Directory -Force -Path $w | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $w 'old_render.png'), ('i' * 80), $ascii)
+    Write-Host "sync fixture: $syncDocs"
+}
+
+Invoke-Stage -Name 'WorkSweep sync-folder warnings + Status note (report only)' -Body {
+    $syncDocs = Join-Path $stateDir 'Documents'
+    $wr = Join-Path $syncDocs 'Codex'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $wr, '-AuditDir', $auditDir, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([string]$obj.sync_root -notmatch 'Documents$') { throw ('sync_root wrong: ' + [string]$obj.sync_root) }
+    if ([int]$obj.sync_warning_count -ne 3) { throw ('sync warnings expected 3, got ' + $obj.sync_warning_count) }
+    foreach ($w in @($obj.sync_warnings)) {
+        if ([string]$w.action -ne 'report_only' -or $w.delete_candidate -eq $true) { throw ('sync warning must be report_only: ' + [string]$w.path) }
+        if ([string]$w.severity -ne 'INFO') { throw ('small fixture dir must be INFO: ' + [string]$w.path) }
+    }
+    $kinds = @($obj.sync_warnings | ForEach-Object { [string]$_.kind })
+    foreach ($k in @('RUST_TARGET', 'GIT_DIR', 'NODE_MODULES')) { if ($kinds -notcontains $k) { throw ('missing sync warning kind ' + $k) } }
+    foreach ($it in @($obj.items)) {
+        if ([string]$it.path -match '\\target\\|\\node_modules\\|\\\.git\\') { throw ('sync cache leaked into items: ' + [string]$it.path) }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $syncDocs 'PolyWDL_DATA\PolyWDL\target\release\polywdl.exe'))) { throw 'sync warning touched target' }
+    $t2 = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $wr, '-AuditDir', $auditDir)
+    Assert-Contains $t2 '[SYNC_FOLDER]'
+    Assert-Contains $t2 '[REPORT_ONLY: SYNC_FOLDER_WARNING]'
+    Assert-Contains $t2 'RUST_TARGET'
+    $t3 = Invoke-WinSweep -Arguments @('-Mode', 'Status', '-WorkRoot', $wr, '-SnapshotDir', $snapDir, '-AuditDir', $auditDir)
+    Assert-Contains $t3 '[SYNC_FOLDER]'
+    Assert-Contains $t3 'cloud-synced folder'
+}
+
+# -----------------------------------------------------------------------------
 # 3. Python reference core
 # -----------------------------------------------------------------------------
 Invoke-Stage -Name 'Python unit tests (test_cleaner_core.py)' -Body {
