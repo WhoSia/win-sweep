@@ -2668,6 +2668,25 @@ class WorkSweepTests(TempCase):
             self.assertFalse(any(dep in r.split("/") for r in rels), dep)
         self.assertEqual(plan["candidate_count"], 5)
 
+    def test_data_dirs_inside_work_are_never_candidates(self):
+        root = self._build()
+        w = os.path.join(root, "2026-11-13", "physics-paper", "work")
+        old = time.time() - 240 * 3600
+        for rel in (os.path.join("acquire", "a09.pdf"),
+                    os.path.join("examples", "movies", "clip.tif"),
+                    os.path.join("movies", "poster.jpg")):
+            _set_mtime(write_bytes(os.path.join(w, rel), b"a" * 40), old)
+        plan = cc.plan_work_sweep(root)
+        rels = [i["rel"].replace("\\", "/") for i in plan["items"]]
+        for data in ("acquire", "examples", "movies"):
+            self.assertFalse(any(data in r.split("/") for r in rels), data)
+        self.assertEqual(plan["candidate_count"], 5)
+        # the root walk still descends into a folder named examples/ (work/ found)
+        ex = os.path.join(root, "examples", "proj", "work")
+        _set_mtime(write_bytes(os.path.join(ex, "chart_render.png"), b"c" * 30), old)
+        plan2 = cc.plan_work_sweep(root)
+        self.assertIn("chart_render.png", [i["name"] for i in plan2["candidates"]])
+
     def test_empty_date_folder_is_report_only(self):
         root = self._build()
         plan = cc.plan_work_sweep(root)
