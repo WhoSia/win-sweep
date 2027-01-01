@@ -2480,7 +2480,7 @@ def execute_temp_clean(plan: dict, *, apply: bool = False, permanent: bool = Fal
     root = result.get("temp_root", "")
     for c in result["candidates"]:
         path = c["path"]
-        if not root or not _is_within(path, root) or is_protected_path(path):
+        if not root or not _is_strictly_within(path, root) or is_protected_path(path):
             c["status"] = "refused"
             result["errors"].append(f"REFUSED: {path}")
             continue
@@ -2918,7 +2918,7 @@ def execute_work_sweep(plan: dict, *, apply: bool = False, permanent: bool = Fal
     root = result.get("work_root", "")
     for c in result["candidates"]:
         path = c["path"]
-        if not root or not _is_within(path, root) or work_path_has_outputs(path):
+        if not root or not _is_strictly_within(path, root) or work_path_has_outputs(path):
             c["status"] = "refused"
             result["errors"].append(f"REFUSED: {path}")
             continue
@@ -4016,6 +4016,17 @@ def _is_within(path: str, root: str) -> bool:
         p = os.path.normcase(os.path.abspath(path))
         r = os.path.normcase(os.path.abspath(root))
         return p == r or p.startswith(r.rstrip("\\/") + os.sep)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_strictly_within(path: str, root: str) -> bool:
+    """Strict containment: the root itself is never a candidate.
+    Parity with win-sweep.ps1 Test-TempPathWithin (returns $false when path == root)."""
+    if not _is_within(path, root):
+        return False
+    try:
+        return os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(root))
     except (OSError, ValueError):
         return False
 
