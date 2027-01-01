@@ -2355,6 +2355,25 @@ class TempCleanTests(TempCase):
         self.assertEqual(res["candidates"][0]["status"], "refused")
         self.assertTrue(os.path.isdir(os.path.join(docs, "old_dir")))
 
+    def test_root_itself_candidate_refused_on_apply(self):
+        docs = os.path.join(self.tmp, "troot_self")
+        write_bytes(os.path.join(docs, "old_dir", "x.bin"), b"x" * 10)
+        age_tree(docs, 72)
+        plan = cc.plan_temp_clean(docs)
+        self.assertEqual(plan["candidate_count"], 1)
+        tampered = json.loads(json.dumps(plan))
+        tampered["candidates"][0]["path"] = docs
+        res = cc.execute_temp_clean(tampered, apply=True, recycle_fn=lambda p: None)
+        self.assertEqual(res["deleted_count"], 0)
+        self.assertEqual(res["candidates"][0]["status"], "refused")
+        self.assertTrue(os.path.isdir(docs))
+
+    def test_strict_within_rejects_root_and_sibling_prefix(self):
+        root = os.path.join(self.tmp, "r")
+        self.assertTrue(cc._is_strictly_within(os.path.join(root, "child"), root))
+        self.assertFalse(cc._is_strictly_within(root, root))
+        self.assertFalse(cc._is_strictly_within(os.path.join(self.tmp, "r-evil", "child"), root))
+
     def test_cli_temp_clean_json(self):
         troot = self._build()
         buf = io.StringIO()
@@ -2821,6 +2840,17 @@ class WorkSweepTests(TempCase):
         os.makedirs(sysdir, exist_ok=True)
         with self.assertRaises(ValueError):
             cc.plan_work_sweep(sysdir)
+
+    def test_root_itself_candidate_refused_on_apply(self):
+        root = self._build()
+        plan = cc.plan_work_sweep(root)
+        self.assertGreaterEqual(plan["candidate_count"], 1)
+        tampered = json.loads(json.dumps(plan))
+        tampered["candidates"][0]["path"] = root
+        res = cc.execute_work_sweep(tampered, apply=True, recycle_fn=lambda p: None)
+        self.assertEqual(res["deleted_count"], plan["candidate_count"] - 1)
+        self.assertEqual(res["candidates"][0]["status"], "refused")
+        self.assertTrue(os.path.isdir(root))
 
     def test_cli_work_sweep_json_and_text(self):
         root = self._build()
