@@ -2687,6 +2687,34 @@ class WorkSweepTests(TempCase):
         plan2 = cc.plan_work_sweep(root)
         self.assertIn("chart_render.png", [i["name"] for i in plan2["candidates"]])
 
+    def test_data_dir_real_names_a09_and_modelTissueFlow_stay_protected(self):
+        """Hardening (Q386): the real Q350 false positives - acquire/a09_*.pdf, examples/modelTissueFlow/*.tif."""
+        root = self._build()
+        w = os.path.join(root, "2026-11-13", "physics-paper", "work")
+        old = time.time() - 240 * 3600
+        protected = (
+            os.path.join("acquire", "a09_2026_scan.pdf"),
+            os.path.join("acquire", "paper", "a09_cover.PNG"),
+            os.path.join("examples", "modelTissueFlow", "slice_001.tif"),
+            os.path.join("examples", "modelTissueFlow", "nested", "slice_002.TIFF"),
+            os.path.join("movies", "demo", "poster.JPG"),
+            os.path.join("Acquire", "a09_x.pdf"),
+        )
+        for rel in protected:
+            _set_mtime(write_bytes(os.path.join(w, rel), b"a" * 40), old)
+        plan = cc.plan_work_sweep(root)
+        got = {os.path.normcase(i["path"]) for i in plan["items"]}
+        for rel in protected:
+            self.assertNotIn(os.path.normcase(os.path.join(w, rel)), got, rel)
+        self.assertEqual(plan["candidate_count"], 5)
+        self.assertEqual(sorted(c["name"] for c in plan["candidates"]),
+                         ["1392.exe", "packages", "packed_01.png", "question_render.pdf", "work-check.exe"])
+        # not over-protected: a .tif outside the data dirs is still a RENDER_CACHE candidate
+        _set_mtime(write_bytes(os.path.join(w, "modelTissueFlow", "slice_003.tif"), b"a" * 40), old)
+        plan2 = cc.plan_work_sweep(root)
+        self.assertIn("slice_003.tif", [c["name"] for c in plan2["candidates"]])
+        self.assertEqual(plan2["candidate_count"], 6)
+
     def test_empty_date_folder_is_report_only(self):
         root = self._build()
         plan = cc.plan_work_sweep(root)
