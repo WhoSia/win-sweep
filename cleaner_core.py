@@ -2462,10 +2462,13 @@ def plan_temp_clean(temp_root: str, *, min_age_hours: float = DEFAULT_TEMP_MIN_A
 
 def execute_temp_clean(plan: dict, *, apply: bool = False, permanent: bool = False,
                        recycle_fn: Optional[Callable[[str], None]] = None,
-                       delete_fn: Optional[Callable[[str], None]] = None) -> dict:
+                       delete_fn: Optional[Callable[[str], None]] = None,
+                       in_use_probe: Optional[Callable[[str, bool], str]] = None) -> dict:
     """Apply a TempClean plan. Recycle Bin only unless an explicit delete_fn is
     supplied for permanent mode (the Python core never permanently deletes by
-    itself). A locked item is counted and skipped - it never aborts the sweep."""
+    itself). A locked item is counted and skipped - it never aborts the sweep.
+    v0.5: every item is re-probed for IN_USE right before the move (PS parity;
+    inject in_use_probe(path, is_dir) to test it)."""
     result = json.loads(json.dumps(plan))
     result["applied"] = False
     result["dry_run"] = True
@@ -2482,6 +2485,19 @@ def execute_temp_clean(plan: dict, *, apply: bool = False, permanent: bool = Fal
             continue
         if not os.path.lexists(path):
             c["status"] = "missing"
+            continue
+        is_dir = c.get("kind") == "dir"
+        if in_use_probe is not None:
+            detail = in_use_probe(path, is_dir) or ""
+        elif is_dir:
+            detail = probe_dir_in_use(path)
+        else:
+            detail = probe_file_in_use(path)
+        if detail:
+            c["status"] = "in_use_skipped"
+            c["reason"] = IN_USE_REASON
+            c["in_use_detail"] = detail
+            result["in_use_count"] += 1
             continue
         try:
             if permanent:
