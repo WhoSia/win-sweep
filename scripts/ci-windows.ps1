@@ -1080,6 +1080,10 @@ Invoke-Stage -Name 'Build WorkSweep fixture' -Body {
     [System.IO.File]::WriteAllText((Join-Path $w 'work-check.exe'), ('e' * 50), $ascii)
     [System.IO.File]::WriteAllText((Join-Path $w 'fresh-check.exe'), ('f' * 20), $ascii)
     [System.IO.File]::WriteAllText((Join-Path $w 'notes.txt'), ('n' * 10), $ascii)
+    New-Item -ItemType Directory -Force -Path (Join-Path $w 'acquire') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $w 'examples\movies') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $w 'acquire\a09.pdf'), ('a' * 60), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'examples\movies\clip.tif'), ('t' * 60), $ascii)
     [System.IO.File]::WriteAllText((Join-Path $proj 'outputs\result.docx'), ('o' * 400), $ascii)
     [System.IO.File]::WriteAllText((Join-Path $w 'outputs\keep.png'), ('k' * 70), $ascii)
     $gp = Join-Path $ws '2026-08-31\git-proj'
@@ -1133,6 +1137,7 @@ Invoke-Stage -Name 'WorkSweep dry-run (-Json protections, IN_USE_SKIPPED)' -Body
             if ([string]$it.path -match '\\outputs\\') { throw ('outputs leaked into WorkSweep items: ' + $it.path) }
             if ([string]$it.path -match 'git-proj') { throw ('git repo work leaked into WorkSweep items: ' + $it.path) }
             if ([string]$it.path -match '\\node_modules\\') { throw ('dependency dir leaked into WorkSweep items: ' + $it.path) }
+            if ([string]$it.path -match '\\acquire\\|\\examples\\|\\movies\\') { throw ('data dir leaked into WorkSweep items: ' + $it.path) }
         }
         if (@($dry.git_protected).Count -ne 1) { throw ("expected 1 git_protected work dir, got " + @($dry.git_protected).Count) }
         if (@($dry.git_protected)[0] -notmatch 'git-proj\\work$') { throw 'git_protected path wrong' }
@@ -1204,7 +1209,7 @@ Invoke-Stage -Name 'WorkSweep -Apply (Recycle Bin; outputs, source.pdf, IN_USE s
     }
     foreach ($rel in @('2026-11-13\physics-paper\outputs\result.docx', '2026-11-13\physics-paper\work\source.pdf',
                        '2026-11-13\physics-paper\work\locked_render.png', '2026-11-13\physics-paper\work\fresh-check.exe',
-                       '2026-11-13\physics-paper\work\notes.txt', '2026-11-13\physics-paper\work\outputs\keep.png',
+                       '2026-11-13\physics-paper\work\acquire\a09.pdf', '2026-11-13\physics-paper\work\examples\movies\clip.tif', '2026-11-13\physics-paper\work\notes.txt', '2026-11-13\physics-paper\work\outputs\keep.png',
                        '2026-09-19\docx-task\work\packages\locked.dll', '2026-09-19\docx-task\work\packages\other.dll',
                        '2026-08-31\git-proj\work\packages\x.dll', '2026-08-31\git-proj\work\old-render.png',
                        '2026-12-15')) {
