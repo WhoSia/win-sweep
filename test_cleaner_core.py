@@ -2652,6 +2652,22 @@ class WorkSweepTests(TempCase):
         self.assertTrue(plan["git_protected"][0].endswith(os.path.join("git-proj", "work")))
         self.assertTrue(os.path.isdir(os.path.join(root, "2026-08-31", "git-proj", "work", "packages")))
 
+    def test_dependency_dirs_inside_work_are_never_walked(self):
+        root = self._build()
+        w = os.path.join(root, "2026-11-13", "physics-paper", "work")
+        old = time.time() - 240 * 3600
+        for rel in (os.path.join("node_modules", "shop-pkg", "logo.png"),
+                    os.path.join("node_modules", "bin", "tool.exe"),
+                    os.path.join(".venv", "Scripts", "python.exe"),
+                    os.path.join("target", "release", "build.exe"),
+                    os.path.join("__pycache__", "mod.cpython-312.pyc")):
+            _set_mtime(write_bytes(os.path.join(w, rel), b"z" * 40), old)
+        plan = cc.plan_work_sweep(root)
+        rels = [i["rel"].replace("\\", "/") for i in plan["items"]]
+        for dep in ("node_modules", ".venv", "target", "__pycache__"):
+            self.assertFalse(any(dep in r.split("/") for r in rels), dep)
+        self.assertEqual(plan["candidate_count"], 5)
+
     def test_empty_date_folder_is_report_only(self):
         root = self._build()
         plan = cc.plan_work_sweep(root)
