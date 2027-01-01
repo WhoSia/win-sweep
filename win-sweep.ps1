@@ -3270,6 +3270,9 @@ function Invoke-TempClean {
 $script:WorkRenderExts = @('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff', '.pdf', '.svg')
 $script:WorkOutputSegments = @('outputs', 'output')
 $script:WorkWalkPrune = @('outputs', 'output', '.git', 'node_modules', '.venv', 'venv', 'target', '__pycache__')
+# Work-tree data folders (real assets: work\acquire, work\examples, work\movies) - skipped by the work-tree file walk only,
+# so the root walk still descends into a folder with these names to find its work\ folder.
+$script:WorkDataDirs = @('acquire', 'examples', 'movies')
 $script:WorkDateDirPattern = '^\d{4}-\d{2}-\d{2}$'
 $script:WorkSourcePattern = '(?i)(^|[-_. ])(source|original|input|raw|orig)([-_. ]|$)'
 $script:WorkHardSystemSegments = @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information')
@@ -3451,7 +3454,7 @@ function Invoke-WorkSweep {
             })
             break
         }
-        # 2) individual files under this work tree (packages, outputs/.git and dependency dirs skipped)
+        # 2) individual files under this work tree (packages, outputs/.git, dependency dirs and data dirs skipped)
         $fstack = [System.Collections.Generic.Stack[string]]::new()
         $fstack.Push($wd)
         while ($fstack.Count -gt 0) {
@@ -3462,7 +3465,7 @@ function Invoke-WorkSweep {
                 if (Test-IsReparse -Entry $e) { continue }
                 if ($e -is [System.IO.DirectoryInfo]) {
                     $nl = $e.Name.ToLowerInvariant()
-                    if ($script:WorkWalkPrune -contains $nl) { continue }
+                    if (($script:WorkWalkPrune -contains $nl) -or ($script:WorkDataDirs -contains $nl)) { continue }
                     if ($cur.Equals($wd, [System.StringComparison]::OrdinalIgnoreCase) -and $nl -eq 'packages') { continue }
                     $fstack.Push($e.FullName)
                     continue
