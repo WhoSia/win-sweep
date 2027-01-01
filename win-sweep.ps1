@@ -3451,7 +3451,7 @@ function Invoke-WorkSweep {
             })
             break
         }
-        # 2) individual files under this work tree (packages/outputs/.git skipped)
+        # 2) individual files under this work tree (packages, outputs/.git and dependency dirs skipped)
         $fstack = [System.Collections.Generic.Stack[string]]::new()
         $fstack.Push($wd)
         while ($fstack.Count -gt 0) {
@@ -3462,7 +3462,7 @@ function Invoke-WorkSweep {
                 if (Test-IsReparse -Entry $e) { continue }
                 if ($e -is [System.IO.DirectoryInfo]) {
                     $nl = $e.Name.ToLowerInvariant()
-                    if ($nl -eq 'outputs' -or $nl -eq 'output' -or $nl -eq '.git') { continue }
+                    if ($script:WorkWalkPrune -contains $nl) { continue }
                     if ($cur.Equals($wd, [System.StringComparison]::OrdinalIgnoreCase) -and $nl -eq 'packages') { continue }
                     $fstack.Push($e.FullName)
                     continue
