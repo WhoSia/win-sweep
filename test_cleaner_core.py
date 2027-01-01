@@ -2907,5 +2907,94 @@ class VenvAuditTests(TempCase):
         self.assertIn("py 3.12.1", text)
 
 
+class SyncFolderWarningTests(TempCase):
+    """v0.6 SYNC_FOLDER_WARNING: .git/target/node_modules/.venv in a cloud-synced folder are report-only."""
+
+    def _docs(self) -> str:
+        docs = os.path.join(self.tmp, "Documents")
+        proj = os.path.join(docs, "PolyWDL_DATA", "PolyWDL")
+        write_bytes(os.path.join(proj, "target", "release", "polywdl.exe"), b"t" * 5000)
+        write_bytes(os.path.join(proj, ".git", "HEAD"), b"ref: refs/heads/main")
+        write_bytes(os.path.join(docs, "webapp", "node_modules", "pkg", "index.js"), b"n" * 300)
+        write_bytes(os.path.join(docs, "OCR-Forge", ".venv", "Scripts", "python.exe"), b"v" * 700)
+        wr = os.path.join(docs, "Codex")
+        w = os.path.join(wr, "2026-11-13", "physics-paper", "work")
+        write_bytes(os.path.join(w, "old_render.png"), b"i" * 80)
+        write_bytes(os.path.join(w, "source.pdf"), b"s" * 200)
+        age_tree(wr, 240)
+        return docs
+
+    def test_find_sync_root_markers(self):
+        self.assertEqual(cc.find_sync_root(r"C:\Users\kimwo\Documents\PolyWDL_DATA\PolyWDL"),
+                         ("C:/Users/kimwo/Documents", "Documents"))
+        self.assertEqual(cc.find_sync_root("/home/u/OneDrive - Personal/proj/x"),
+                         ("/home/u/OneDrive - Personal", "OneDrive - Personal"))
+        self.assertEqual(cc.find_sync_root("/mnt/g/\ub0b4 \ub4dc\ub77c\uc774\ube0c/x"), ("/mnt/g/\ub0b4 \ub4dc\ub77c\uc774\ube0c", "\ub0b4 \ub4dc\ub77c\uc774\ube0c"))
+        for plain in ("/home/u/projects/x", "", None):
+            self.assertEqual(cc.find_sync_root(plain), ("", ""))
+
+    def test_sync_warnings_are_report_only_never_candidates(self):
+        docs = self._docs()
+        wr = os.path.join(docs, "Codex")
+        plan = cc.plan_work_sweep(wr)
+        self.assertEqual(plan["sync_root"], docs.replace("\\", "/"))
+        self.assertEqual(plan["sync_marker"], "Documents")
+        self.assertEqual(plan["sync_warning_count"], 4)
+        self.assertEqual(sorted(w["kind"] for w in plan["sync_warnings"]),
+                         ["GIT_DIR", "NODE_MODULES", "RUST_TARGET", "VENV"])
+        for w in plan["sync_warnings"]:
+            self.assertEqual(w["action"], "report_only")
+            self.assertFalse(w["delete_candidate"])
+            self.assertEqual(w["severity"], "INFO")
+            self.assertTrue(w["advice"], w["kind"])
+        item_paths = [os.path.normcase(i["path"]) for i in plan["items"]]
+        for w in plan["sync_warnings"]:
+            self.assertNotIn(os.path.normcase(w["path"]), item_paths)
+        self.assertEqual(plan["candidate_count"], 1)
+        self.assertEqual(plan["candidate_bytes"], 80)
+        text = cc.render_work_sweep_report(plan)
+        self.assertIn("[SYNC_FOLDER]", text)
+        self.assertIn("[REPORT_ONLY: SYNC_FOLDER_WARNING]", text)
+        self.assertIn("RUST_TARGET", text)
+        for w in plan["sync_warnings"]:
+            self.assertTrue(os.path.isdir(w["path"]), w["path"])
+
+    def test_apply_recycles_candidates_only_not_sync_warnings(self):
+        docs = self._docs()
+        wr = os.path.join(docs, "Codex")
+        plan = cc.plan_work_sweep(wr)
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+
+        def fake_recycle(p: str) -> None:
+            dest = os.path.join(bin_dir, os.path.basename(p) + "_" + str(len(os.listdir(bin_dir))))
+            shutil.move(p, dest)
+
+        res = cc.execute_work_sweep(plan, apply=True, recycle_fn=fake_recycle)
+        self.assertEqual(res["deleted_count"], 1)
+        self.assertEqual(len(os.listdir(bin_dir)), 1)
+        for w in res["sync_warnings"]:
+            self.assertTrue(os.path.isdir(w["path"]), w["path"])
+
+    def test_severity_threshold_limit_optout_and_non_synced_root(self):
+        docs = os.path.join(self.tmp, "Documents")
+        write_bytes(os.path.join(docs, "big", "target", "f.bin"), b"x" * (200 * 1024))
+        w, count, total = cc.detect_sync_folder_warnings(docs, marker="Documents", severity_bytes=100 * 1024)
+        self.assertEqual((count, total), (1, 200 * 1024))
+        self.assertEqual(w[0]["severity"], "WARN")
+        w2, _, _ = cc.detect_sync_folder_warnings(docs, severity_bytes=1024 * 1024)
+        self.assertEqual(w2[0]["severity"], "INFO")
+        limited, c3, t3 = cc.detect_sync_folder_warnings(docs, limit=0)
+        self.assertEqual((len(limited), c3, t3), (0, 1, 200 * 1024))
+        plain = os.path.join(self.tmp, "Codex")
+        write_bytes(os.path.join(plain, "2026-11-13", "p", "work", "old.png"), b"i" * 80)
+        age_tree(plain, 240)
+        p = cc.plan_work_sweep(plain)
+        self.assertEqual((p["sync_root"], p["sync_warning_count"], p["sync_warnings"]), ("", 0, []))
+        self.assertEqual(p["candidate_count"], 1)
+        off = cc.plan_work_sweep(os.path.join(docs, "big"), sync_audit=False)
+        self.assertEqual((off["sync_audit"], off["sync_root"], off["sync_warning_count"]), (False, "", 0))
+
+
 if __name__ == "__main__":
     unittest.main()
