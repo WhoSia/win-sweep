@@ -3071,6 +3071,79 @@ def venv_key_packages(site_packages: str) -> list[str]:
     return [p for p in VENV_KEY_PACKAGES if p in found]
 
 
+def analyze_venv_audit(roots: Iterable[str], *, max_depth: int = DEFAULT_VENV_MAX_DEPTH) -> dict:
+    """Read-only inventory of Python virtualenvs under roots. Never creates, moves or deletes.
+
+    A folder is a virtualenv when it holds `Scripts/python.exe` (or `bin/python`) or a
+    `pyvenv.cfg` marker; the walk stops descending at a virtualenv and never follows
+    reparse points or symlinks. Size is the whole folder (same roll-up as WorkSweep)."""
+    root_list = [os.path.abspath(str(r)) for r in (roots or []) if str(r or "").strip()]
+    venvs: list[dict] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    for root in root_list:
+        if not os.path.isdir(root):
+            errors.append(f"ROOT_NOT_FOUND: {root}")
+            continue
+        stack: list[tuple[str, int]] = [(root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            if is_venv_dir(cur):
+                key = os.path.normcase(os.path.realpath(cur))
+                if key not in seen:
+                    seen.add(key)
+                    m = _measure_work_dir(cur)
+                    sp = venv_site_packages(cur)
+                    b = int(m["bytes"])
+                    venvs.append({
+                        "path": cur, "name": os.path.basename(cur),
+                        "python": venv_python_path(cur),
+                        "python_version": venv_python_version(cur),
+                        "packages": venv_key_packages(sp),
+                        "bytes": b, "mb": round(b / 1048576.0, 1),
+                        "files": int(m["files"]), "site_packages": bool(sp),
+                    })
+                continue
+            if depth >= max_depth:
+                continue
+            try:
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for e in entries:
+                try:
+                    if _is_reparse_or_link(e) or not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                if e.name.lower() in SKIP_DIR_NAMES:
+                    continue
+                stack.append((e.path, depth + 1))
+    venvs.sort(key=lambda v: (-int(v["bytes"]), v["path"].lower()))
+    total = sum(int(v["bytes"]) for v in venvs)
+    by_pkg: dict[str, list[str]] = {}
+    for v in venvs:
+        for p in v["packages"]:
+            by_pkg.setdefault(p, []).append(v["path"])
+    duplicates = [{"package": p, "count": len(paths), "venvs": paths}
+                  for p, paths in by_pkg.items() if len(paths) > 1]
+    duplicates.sort(key=lambda d: (-int(d["count"]), VENV_KEY_PACKAGES.index(d["package"])))
+    warnings: list[str] = []
+    if len(venvs) > 1:
+        warnings.append(f"{len(venvs)} virtualenvs total {round(total / 1048576.0, 1)} MB - one shared venv "
+                        "can serve several repos (nothing is deleted here)")
+    for d in duplicates:
+        warnings.append(f"DUPLICATE {d['package']}: installed in {d['count']} venvs - reuse one copy instead")
+    return {
+        "mode": "VenvAudit", "read_only": True,
+        "roots": root_list, "max_depth": int(max_depth),
+        "venvs": venvs, "count": len(venvs),
+        "total_bytes": total, "total_mb": round(total / 1048576.0, 1),
+        "duplicates": duplicates, "warnings": warnings, "errors": errors,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 8c. v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp)
 # ---------------------------------------------------------------------------
