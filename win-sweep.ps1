@@ -30,6 +30,7 @@
     ArchiveVerify   : v0.2 retired-folder archive round-trip (SHA256.txt / ZIP member sha256 vs manifest / -DriveDir copy)
     TempDryRun      : v0.2 safe Temp cleanup dry-run (classify only; DiagOutputDir bypass files protected)
     WorkSweep       : v0.5 agent/project work folder sweep (work\packages, render cache, test .exe; outputs/ never touched)
+    VenvAudit       : v0.6 read-only .venv inventory (MB, Python version, key packages, duplicate-package warnings)
     AgentSessions   : v0.3 Claude (.claude\projects) + Codex (.codex) session cleanup - DRY-RUN default; -Apply to delete
     ClaudeProjects  : v0.3 alias for -Mode AgentSessions -Providers claude
 
@@ -78,6 +79,12 @@
 .PARAMETER ProtectSourcePdf
     v0.5 WorkSweep source-name guard, ON by default: source.pdf / original.* / input* / raw* render files
     are never candidates. Disable with -ProtectSourcePdf:$false.
+
+.PARAMETER VenvRoots
+    v0.6 VenvAudit roots (default: the user's Documents folder, plus .venvs when it exists). Read-only.
+
+.PARAMETER VenvMaxDepth
+    v0.6 VenvAudit folder depth limit below each root (default 4).
 
 .PARAMETER MinAgeHours
     Do not touch candidates modified more recently than this many hours. Default 24.
@@ -152,7 +159,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'TempClean', 'Hygiene', 'RepoAudit', 'AgentSessions', 'ClaudeProjects', 'WorkSweep')]
+    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'TempClean', 'Hygiene', 'RepoAudit', 'AgentSessions', 'ClaudeProjects', 'WorkSweep', 'VenvAudit')]
     [string]$Mode = 'Status',
 
     [string[]]$Roots = @($env:USERPROFILE),
@@ -221,7 +228,9 @@ param(
     [double]$VSHygieneGiB = 2.0,
     [string]$WorkRoot = 'C:\Users\kimwo\Documents\Codex',
     [int]$WorkMinAgeDays = 7,
-    [switch]$ProtectSourcePdf = $true
+    [switch]$ProtectSourcePdf = $true,
+    [string[]]$VenvRoots = @(),
+    [int]$VenvMaxDepth = 4
 )
 
 Set-StrictMode -Version Latest
@@ -3694,6 +3703,121 @@ function Invoke-WorkSweep {
     Write-Output ($lines -join "`n")
 }
 
+# --- v0.6 VenvAudit (read-only .venv inventory: MB, Python version, key packages) ---
+
+function Invoke-VenvAudit {
+    # READ-ONLY: never creates, moves or deletes. Mirrors cleaner_core.analyze_venv_audit.
+    $ErrorActionPreference = 'Continue'
+    $maxD = [int]$VenvMaxDepth
+    if ($maxD -lt 0) { $maxD = 0 }
+    $roots = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in @($VenvRoots)) {
+        $rt = [string]$r
+        if (-not [string]::IsNullOrWhiteSpace($rt)) { $roots.Add([System.IO.Path]::GetFullPath($rt)) }
+    }
+    if ($roots.Count -eq 0) {
+        $roots.Add((Join-Path $env:USERPROFILE 'Documents'))
+        $extraVenvs = Join-Path $env:USERPROFILE '.venvs'
+        if (Test-Path -LiteralPath $extraVenvs -PathType Container) { $roots.Add($extraVenvs) }
+    }
+    $venvs = [System.Collections.Generic.List[object]]::new()
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $seen = @{}
+    foreach ($root in $roots.ToArray()) {
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { $errors.Add('ROOT_NOT_FOUND: ' + $root); continue }
+        $stack = [System.Collections.Generic.Stack[object]]::new()
+        $stack.Push([pscustomobject]@{ path = $root; depth = 0 })
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            $curPath = [string]$cur.path
+            $pyPath = ''
+            foreach ($rel in @('Scripts\python.exe', 'bin\python', 'bin\python3')) {
+                $candPy = Join-Path $curPath $rel
+                if (Test-Path -LiteralPath $candPy -PathType Leaf) { $pyPath = $candPy; break }
+            }
+            $isVenv = (-not [string]::IsNullOrEmpty($pyPath)) -or (Test-Path -LiteralPath (Join-Path $curPath 'pyvenv.cfg') -PathType Leaf)
+            if ($isVenv) {
+                $key = $curPath.ToLowerInvariant()
+                if (-not $seen.ContainsKey($key)) {
+                    $seen[$key] = $true
+                    $m = Measure-WorkDir -Path $curPath
+                    $sp = ''
+                    $winSp = Join-Path $curPath 'Lib\site-packages'
+                    if (Test-Path -LiteralPath $winSp -PathType Container) { $sp = $winSp }
+                    else {
+                        $libDir = Join-Path $curPath 'lib'
+                        if (Test-Path -LiteralPath $libDir -PathType Container) {
+                            $lds = @()
+                            try { $lds = @([System.IO.Directory]::GetDirectories($libDir)) } catch { $lds = @() }
+                            foreach ($ld in $lds) {
+                                $candSp = Join-Path $ld 'site-packages'
+                                if (Test-Path -LiteralPath $candSp -PathType Container) { $sp = $candSp; break }
+                            }
+                        }
+                    }
+                    $pkgs = @(Get-VenvKeyPackages -SitePackages $sp)
+                    $b = [long]$m.bytes
+                    $venvs.Add([pscustomobject]@{
+                        path = $curPath; name = [System.IO.Path]::GetFileName($curPath); python = $pyPath
+                        python_version = (Get-VenvPythonVersion -VenvDir $curPath); packages = @($pkgs)
+                        bytes = $b; mb = [math]::Round(($b / 1048576.0), 1); files = [int]$m.files
+                        site_packages = (-not [string]::IsNullOrEmpty($sp))
+                    })
+                }
+                continue
+            }
+            if ([int]$cur.depth -ge $maxD) { continue }
+            $subs = @()
+            try { $subs = @([System.IO.DirectoryInfo]::new($curPath).GetFileSystemInfos()) } catch { continue }
+            foreach ($e in $subs) {
+                if (Test-IsReparse -Entry $e) { continue }
+                if (-not ($e -is [System.IO.DirectoryInfo])) { continue }
+                if ($script:SkipDirNames -contains $e.Name.ToLowerInvariant()) { continue }
+                $stack.Push([pscustomobject]@{ path = $e.FullName; depth = ([int]$cur.depth + 1) })
+            }
+        }
+    }
+    $sorted = @($venvs.ToArray() | Sort-Object @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.path }; Ascending = $true })
+    $total = [long]0
+    foreach ($v in $sorted) { $total += [long]$v.bytes }
+    $dupMap = @{}
+    foreach ($v in $sorted) {
+        foreach ($pk in @($v.packages)) {
+            $kn = [string]$pk
+            if (-not $dupMap.ContainsKey($kn)) { $dupMap[$kn] = [System.Collections.Generic.List[string]]::new() }
+            $dupMap[$kn].Add([string]$v.path)
+        }
+    }
+    $dups = [System.Collections.Generic.List[object]]::new()
+    foreach ($k in $script:VenvKeyPackages) {
+        $kd = [string]$k
+        if ($dupMap.ContainsKey($kd) -and $dupMap[$kd].Count -gt 1) {
+            $dups.Add([pscustomobject]@{ package = $kd; count = $dupMap[$kd].Count; venvs = @($dupMap[$kd].ToArray()) })
+        }
+    }
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    if ($sorted.Count -gt 1) { $warnings.Add(('{0} virtualenvs total {1:0.0} MB - one shared venv can serve several repos (nothing is deleted here)' -f $sorted.Count, ($total / 1048576.0))) }
+    foreach ($d in $dups.ToArray()) { $warnings.Add(('DUPLICATE {0}: installed in {1} venvs - reuse one copy instead' -f [string]$d.package, [int]$d.count)) }
+    $result = [pscustomobject]@{
+        mode = 'VenvAudit'; read_only = $true; roots = @($roots.ToArray()); max_depth = $maxD
+        venvs = @($sorted); count = $sorted.Count; total_bytes = $total; total_mb = [math]::Round(($total / 1048576.0), 1)
+        duplicates = $dups.ToArray(); warnings = $warnings.ToArray(); errors = $errors.ToArray()
+    }
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 6); return }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add(('=== win-sweep VenvAudit (READ-ONLY) === roots {0} · venvs {1} · total {2:0.0} MB · max depth {3}' -f $roots.Count, $result.count, [double]$result.total_mb, $maxD))
+    foreach ($v in $sorted) {
+        $pkgText = (@($v.packages) -join ',')
+        if ([string]::IsNullOrEmpty($pkgText)) { $pkgText = '-' }
+        $lines.Add(('  {0,8:0.0} MB  py {1,-8}  {2}  {3}' -f [double]$v.mb, [string]$v.python_version, $pkgText, [string]$v.path))
+    }
+    if ($sorted.Count -eq 0) { $lines.Add('  (no virtualenv found under these roots)') }
+    foreach ($w in $warnings.ToArray()) { $lines.Add('  ! ' + [string]$w) }
+    foreach ($e in $errors.ToArray()) { $lines.Add('  ! ' + [string]$e) }
+    $lines.Add('READ-ONLY - nothing was created, moved or deleted.')
+    Write-Output ($lines -join "`n")
+}
+
 # --- v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp) ---
 
 function Get-HygieneSpotify {
@@ -4859,6 +4983,7 @@ switch ($Mode) {
     'TempDryRun'     { Invoke-TempDryRun }
     'TempClean'      { Invoke-TempClean }
     'WorkSweep'      { Invoke-WorkSweep }
+    'VenvAudit'      { Invoke-VenvAudit }
     'Hygiene'        { Invoke-Hygiene }
     'RepoAudit'      { Invoke-RepoAudit }
     'AgentSessions'  { Invoke-AgentSessionsMode }
