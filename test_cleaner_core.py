@@ -2240,6 +2240,29 @@ class TempCleanTests(TempCase):
         self.assertEqual(plan["in_use_count"], 0)
         self.assertEqual(plan["candidate_count"], 8)
 
+    def test_apply_reprobes_in_use_and_skips_item_that_became_busy(self):
+        troot = self._build()
+        plan = cc.plan_temp_clean(troot)
+        self.assertEqual(plan["candidate_count"], 8)
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+
+        def probe(path: str, is_dir: bool) -> str:
+            if path.endswith("old_misc"):
+                return "SHARING_VIOLATION 0x80070020: x.bin"
+            return ""
+
+        res = cc.execute_temp_clean(plan, apply=True, in_use_probe=probe,
+                                    recycle_fn=lambda p: shutil.move(p, os.path.join(bin_dir, os.path.basename(p))))
+        self.assertEqual(res["deleted_count"], 7)
+        self.assertEqual(res["in_use_count"], 1)
+        busy = [c for c in res["candidates"] if c["name"] == "old_misc"][0]
+        self.assertEqual(busy["status"], "in_use_skipped")
+        self.assertEqual(busy["reason"], "PROTECTED_IN_USE")
+        self.assertIn("SHARING_VIOLATION", busy["in_use_detail"])
+        self.assertTrue(os.path.isfile(os.path.join(troot, "old_misc", "x.bin")))
+        self.assertFalse(os.path.exists(os.path.join(troot, "addon.node")))
+
     def test_probe_helpers(self):
         d = os.path.join(self.tmp, "probe_dir")
         for i in range(4):
