@@ -2977,6 +2977,101 @@ def render_work_sweep_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 8b3. v0.6 VenvAudit (read-only virtualenv inventory: MB, Python version, key packages)
+# ---------------------------------------------------------------------------
+
+VENV_KEY_PACKAGES = ("chess", "pytest", "numpy", "pandas", "scipy", "torch",
+                     "pymupdf", "fitz", "PIL", "requests")
+_VENV_PKG_ALIASES = {
+    "chess": ("chess", "python_chess", "python-chess"),
+    "pytest": ("pytest", "_pytest"),
+    "numpy": ("numpy",),
+    "pandas": ("pandas",),
+    "scipy": ("scipy",),
+    "torch": ("torch",),
+    "pymupdf": ("pymupdf",),
+    "fitz": ("fitz",),
+    "PIL": ("pil", "pillow"),
+    "requests": ("requests",),
+}
+_VENV_KEY_BY_STEM = {alias: key for key, aliases in _VENV_PKG_ALIASES.items() for alias in aliases}
+DEFAULT_VENV_MAX_DEPTH = 4
+_VENV_PYTHON_RELS = (("Scripts", "python.exe"), ("bin", "python"), ("bin", "python3"))
+
+
+def venv_python_path(venv_dir: str) -> str:
+    """Return the interpreter path of a virtualenv folder (Scripts/python.exe or bin/python), else ''."""
+    for parts in _VENV_PYTHON_RELS:
+        cand = os.path.join(venv_dir, *parts)
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def is_venv_dir(path: str) -> bool:
+    """A folder is a virtualenv when it holds Scripts/python.exe (bin/python) or a pyvenv.cfg marker."""
+    if os.path.isfile(os.path.join(path, "pyvenv.cfg")):
+        return True
+    return bool(venv_python_path(path))
+
+
+def venv_python_version(venv_dir: str) -> str:
+    """Read `version` / `version_info` from pyvenv.cfg - no interpreter is started (read-only)."""
+    cfg = os.path.join(venv_dir, "pyvenv.cfg")
+    version, info = "", ""
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                key, sep, value = line.partition("=")
+                if not sep:
+                    continue
+                k = key.strip().lower()
+                if k == "version" and not version:
+                    version = value.strip()
+                elif k == "version_info" and not info:
+                    info = ".".join(value.strip().split(".")[:3])
+    except OSError:
+        return "unknown"
+    return version or info or "unknown"
+
+
+def venv_site_packages(venv_dir: str) -> str:
+    """Windows `Lib\\site-packages` or POSIX `lib/pythonX.Y/site-packages` - '' when missing."""
+    win = os.path.join(venv_dir, "Lib", "site-packages")
+    if os.path.isdir(win):
+        return win
+    lib = os.path.join(venv_dir, "lib")
+    try:
+        names = sorted(os.listdir(lib))
+    except OSError:
+        return ""
+    for name in names:
+        cand = os.path.join(lib, name, "site-packages")
+        if os.path.isdir(cand):
+            return cand
+    return ""
+
+
+def venv_key_packages(site_packages: str) -> list[str]:
+    """Key packages present in site-packages, matched by folder name (dist-info/egg-info included)."""
+    if not site_packages:
+        return []
+    try:
+        entries = os.listdir(site_packages)
+    except OSError:
+        return []
+    found: set[str] = set()
+    for entry in entries:
+        nl = entry.lower()
+        if nl.endswith(".dist-info") or nl.endswith(".egg-info"):
+            nl = nl.rsplit(".", 1)[0].split("-")[0]
+        key = _VENV_KEY_BY_STEM.get(nl)
+        if key:
+            found.add(key)
+    return [p for p in VENV_KEY_PACKAGES if p in found]
+
+
+# ---------------------------------------------------------------------------
 # 8c. v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp)
 # ---------------------------------------------------------------------------
 
