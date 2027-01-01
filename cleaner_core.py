@@ -2781,7 +2781,10 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
                         continue
                     if e.is_dir(follow_symlinks=False):
                         nl = e.name.lower()
-                        if nl in ("outputs", "output", ".git"):
+                        # never walk dependency/build dirs inside a work tree
+                        # (node_modules, .venv, target, __pycache__ ...) - same
+                        # prune list as the root walk; outputs/.git stay blocked
+                        if nl in _WORK_WALK_PRUNE:
                             continue
                         if cur == wd and nl == "packages":
                             continue
