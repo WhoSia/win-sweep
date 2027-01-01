@@ -4888,6 +4888,11 @@ function Invoke-StatusMode {
     $analysis = Resolve-MemoryAlerts -Snap $snap
     $disks = @(Get-DiskSummary)
     $highlights = Get-StorageHighlights
+    $syncFolder = Find-WorkSyncRoot -Path $WorkRoot
+    $syncFolderNote = ''
+    if ($null -ne $syncFolder) {
+        $syncFolderNote = ('WorkRoot {0} is inside cloud-synced folder {1} ({2}) - .git / target / node_modules / .venv there sync to the cloud; -Mode WorkSweep lists them (report only)' -f $WorkRoot, [string]$syncFolder.root, [string]$syncFolder.marker)
+    }
     $last = $null
     $sumFile = [System.IO.Path]::Combine($SnapshotDir, 'last-summary.json')
     if (Test-Path -LiteralPath $sumFile -PathType Leaf) {
@@ -4900,6 +4905,8 @@ function Invoke-StatusMode {
             analysis = $analysis
             disks = $disks
             highlights = $highlights
+            sync_folder = $syncFolder
+            sync_folder_note = $syncFolderNote
             last_scan = $last
         }
         Write-Output ($payload | ConvertTo-Json -Depth 7)
@@ -4923,6 +4930,7 @@ function Invoke-StatusMode {
         $lines.Add(('Disk {0}: free {1:0.0} GB / {2:0.0} GB ({3:0.0}%)' -f $d.drive, [double]$d.free_gb, [double]$d.size_gb, [double]$d.free_percent))
     }
     foreach ($hl in @(Format-StorageHighlightLines -Highlights $highlights)) { $lines.Add([string]$hl) }
+    if (-not [string]::IsNullOrEmpty($syncFolderNote)) { $lines.Add('  i [SYNC_FOLDER] ' + $syncFolderNote) }
     if ($null -ne $last) {
         $lines.Add(('Last scan: {0} · total {1} · reclaimable {2} ({3} findings)' -f $last.date, (Format-ByteSize ([long]$last.total_bytes)), (Format-ByteSize ([long]$last.reclaimable_bytes)), [int]$last.findings_count))
     } else {
