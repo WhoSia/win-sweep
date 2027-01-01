@@ -313,7 +313,7 @@ scripts/ci-windows.ps1           Windows CI driver (PowerShell 5.1 child process
 scripts/hidden-run.vbs           windowless launcher for the opt-in scheduled tasks
 scripts/windows-ci.workflow.yml  canonical source of .github/workflows/windows-ci.yml (owner creates it once on GitHub web)
 docs/ARCHITECTURE.md             design, guard order, classification matrix, snapshot schema, verification matrix
-AGENTS.md                        operating rules + shared harness pointers (dispatch-hub @ 780e842)
+AGENTS.md                        operating rules + shared harness pointers (dispatch-hub @ 41414a5)
 AGENT_CLEANUP_SNIPPET.md         12-line drop-in contract for AGENTS.md / CLAUDE.md
 LICENSE                          MIT
 ```
