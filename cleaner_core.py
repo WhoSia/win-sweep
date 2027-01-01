@@ -3164,6 +3164,84 @@ def render_venv_audit_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 8b4. v0.6 Cloud-synced folder warnings (read-only: .git / target / node_modules / .venv)
+# ---------------------------------------------------------------------------
+
+SYNC_FOLDER_MARKERS = ("documents", "문서", "onedrive", "dropbox", "google drive", "내 드라이브",
+                       "my drive", "icloud drive")
+SYNC_RISK_DIRS = {".git": "GIT_DIR", "target": "RUST_TARGET", "node_modules": "NODE_MODULES",
+                  ".venv": "VENV", "venv": "VENV"}
+SYNC_RISK_ADVICE = {
+    "GIT_DIR": "git history inside a cloud-synced folder - keep the repo on a non-synced path (e.g. C:\\Dev)",
+    "RUST_TARGET": "Rust build cache inside a cloud-synced folder - move the project out (e.g. C:\\Dev), then delete it by hand",
+    "NODE_MODULES": "node dependency tree inside a cloud-synced folder - move the project out (e.g. C:\\Dev)",
+    "VENV": "Python virtualenv inside a cloud-synced folder - reuse one shared venv outside the synced folder",
+}
+SYNC_WARN_SEVERITY_BYTES = 100 * 1024 * 1024
+SYNC_WARN_LIMIT = 25
+
+
+def find_sync_root(path: str) -> tuple[str, str]:
+    """Return (sync_root, marker) when path sits inside a cloud-synced folder, else ('', '').
+
+    Markers are matched per path segment (case-insensitive): Documents, OneDrive, Dropbox,
+    Google Drive, iCloud Drive. The returned root uses forward slashes (fine on Windows too)."""
+    norm = str(path or "").replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    for i, seg in enumerate(parts):
+        low = seg.lower()
+        if any(m in low for m in SYNC_FOLDER_MARKERS):
+            lead = "/" if norm.startswith("/") else ""
+            return lead + "/".join(parts[:i + 1]), seg
+    return "", ""
+
+
+def detect_sync_folder_warnings(sync_root: str, *, marker: str = "",
+                                severity_bytes: int = SYNC_WARN_SEVERITY_BYTES,
+                                limit: int = SYNC_WARN_LIMIT) -> tuple[list[dict], int, int]:
+    """Read-only walk of a cloud-synced folder for .git / target / node_modules / .venv.
+
+    Returns (warnings (top `limit` by size), total count, total bytes). Nothing is deleted,
+    moved or marked as a delete candidate: every entry is action=report_only."""
+    found: list[dict] = []
+    if not sync_root or not os.path.isdir(sync_root):
+        return found, 0, 0
+    stack = [sync_root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if _is_reparse_or_link(e) or not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            nl = e.name.lower()
+            if nl in SKIP_DIR_NAMES:
+                continue
+            kind = SYNC_RISK_DIRS.get(nl)
+            if not kind:
+                stack.append(e.path)
+                continue
+            m = _measure_work_dir(e.path)
+            b = int(m["bytes"])
+            rel = os.path.relpath(e.path, sync_root).replace("\\", "/")
+            found.append({
+                "kind": kind, "path": e.path, "rel": rel, "bytes": b, "files": int(m["files"]),
+                "severity": "WARN" if b >= int(severity_bytes) else "INFO",
+                "sync_root": sync_root, "marker": marker, "action": "report_only",
+                "delete_candidate": False, "advice": SYNC_RISK_ADVICE[kind],
+            })
+    found.sort(key=lambda w: (-int(w["bytes"]), w["path"].lower()))
+    total_bytes = sum(int(w["bytes"]) for w in found)
+    return found[:max(0, int(limit))], len(found), total_bytes
+
+
+# ---------------------------------------------------------------------------
 # 8c. v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp)
 # ---------------------------------------------------------------------------
 
