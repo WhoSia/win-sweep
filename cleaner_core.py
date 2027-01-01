@@ -33,6 +33,7 @@ CLI examples
   python3 cleaner_core.py hygiene [--apply] [--emit-scheduled-task-script]     # v0.4 Spotify/Brave/VS Temp
   python3 cleaner_core.py repo-audit --documents-root <dir> --json             # v0.4 report-only duplicates
   python3 cleaner_core.py work-sweep --work-root <dir> --json                    # v0.5 WorkSweep plan (dry-run)
+  python3 cleaner_core.py venv-audit --root <dir> [--json]                      # v0.6 read-only .venv inventory
 """
 from __future__ import annotations
 
@@ -3144,6 +3145,24 @@ def analyze_venv_audit(roots: Iterable[str], *, max_depth: int = DEFAULT_VENV_MA
     }
 
 
+def render_venv_audit_report(result: dict) -> str:
+    lines = [f"=== win-sweep VenvAudit (READ-ONLY) === roots {len(result.get('roots', []))} · "
+             f"venvs {result.get('count', 0)} · total {result.get('total_mb', 0.0):.1f} MB · "
+             f"max depth {result.get('max_depth', DEFAULT_VENV_MAX_DEPTH)}"]
+    for v in result.get("venvs", []):
+        pkgs = ",".join(v.get("packages") or []) or "-"
+        lines.append(f"  {v.get('mb', 0.0):8.1f} MB  py {str(v.get('python_version', 'unknown')):<8}  "
+                     f"{pkgs}  {v.get('path')}")
+    if not result.get("venvs"):
+        lines.append("  (no virtualenv found under these roots)")
+    for w in result.get("warnings", []):
+        lines.append("  ! " + w)
+    for e in result.get("errors", []):
+        lines.append("  ! " + e)
+    lines.append("READ-ONLY - nothing was created, moved or deleted.")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # 8c. v0.4 Hygiene (recurrence prevention: Spotify prefs, Brave Cache, VS Temp)
 # ---------------------------------------------------------------------------
@@ -4625,6 +4644,16 @@ def _cmd_work_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_venv_audit(args: argparse.Namespace) -> int:
+    roots = args.root if args.root else [os.path.join(os.path.expanduser("~"), "Documents")]
+    result = analyze_venv_audit(roots, max_depth=args.max_depth)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_venv_audit_report(result))
+    return 0
+
+
 def _cmd_agent_sessions(args: argparse.Namespace) -> int:
     providers = [p.strip().lower() for p in str(args.providers or "claude,codex").split(",") if p.strip()]
     try:
@@ -4758,6 +4787,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ws.add_argument("--no-protect-source-pdf", dest="protect_source_pdf", action="store_false", default=True)
     ws.add_argument("--json", action="store_true")
     ws.set_defaults(func=_cmd_work_sweep)
+
+    va = sub.add_parser("venv-audit", help="v0.6 read-only .venv inventory (MB, Python version, key packages)")
+    va.add_argument("--root", action="append", default=None, help="folder to search (repeatable; default ~/Documents)")
+    va.add_argument("--max-depth", type=int, default=DEFAULT_VENV_MAX_DEPTH)
+    va.add_argument("--json", action="store_true")
+    va.set_defaults(func=_cmd_venv_audit)
 
     hy = sub.add_parser("hygiene", help="v0.4 recurrence prevention (Spotify prefs / Brave Cache / VS Temp)")
     hy.add_argument("--spotify-prefs", default=None)
