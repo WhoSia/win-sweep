@@ -3437,6 +3437,71 @@ function Get-VenvPythonVersion {
     return 'unknown'
 }
 
+# --- v0.6 cloud-synced folder warnings (WorkSweep / Status; READ-ONLY, never a candidate) ---
+
+function Find-WorkSyncRoot {
+    # Returns @{ root; marker } when Path sits inside a cloud-synced folder (Documents, OneDrive,
+    # Dropbox, Google Drive, iCloud Drive), else $null. Path string only - nothing is read or written.
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $norm = ([string]$Path).Replace('\', '/')
+    $parts = @($norm.Split('/') | Where-Object { $_ -ne '' })
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $seg = [string]$parts[$i]
+        $low = $seg.ToLowerInvariant()
+        foreach ($m in $script:SyncFolderMarkers) {
+            if ($low.Contains([string]$m)) {
+                $lead = ''
+                if ($norm.StartsWith('/')) { $lead = '/' }
+                $root = $lead + (($parts[0..$i]) -join '/')
+                return [pscustomobject]@{ root = $root; marker = $seg }
+            }
+        }
+    }
+    return $null
+}
+
+function Get-WorkSyncWarnings {
+    # READ-ONLY: walks a cloud-synced folder for .git / target / node_modules / .venv and measures
+    # them. These are REPORT-ONLY warnings - never WorkSweep candidates, never deleted.
+    param([string]$SyncRoot, [string]$Marker)
+    $out = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($SyncRoot)) { return $out.ToArray() }
+    if (-not (Test-Path -LiteralPath $SyncRoot -PathType Container)) { return $out.ToArray() }
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($SyncRoot)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $entries = @()
+        try { $entries = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) } catch { continue }
+        foreach ($e in $entries) {
+            if (Test-IsReparse -Entry $e) { continue }
+            if (-not ($e -is [System.IO.DirectoryInfo])) { continue }
+            $nl = $e.Name.ToLowerInvariant()
+            if ($script:SkipDirNames -contains $nl) { continue }
+            if ($script:SyncRiskDirs.ContainsKey($nl)) {
+                $kind = [string]$script:SyncRiskDirs[$nl]
+                $m = Measure-WorkDir -Path $e.FullName
+                $b = [long]$m.bytes
+                $sev = 'INFO'
+                if ($b -ge [long]$script:SyncWarnSeverityBytes) { $sev = 'WARN' }
+                $rel = $e.FullName
+                if ($e.FullName.Length -gt $SyncRoot.Length) { $rel = $e.FullName.Substring($SyncRoot.Length).TrimStart([char[]]@('\', '/')) }
+                $out.Add([pscustomobject]@{
+                    kind = $kind; path = $e.FullName; rel = $rel; bytes = $b; files = [int]$m.files
+                    severity = $sev; sync_root = $SyncRoot; marker = $Marker; action = 'report_only'
+                    delete_candidate = $false; advice = [string]$script:SyncRiskAdvice[$kind]
+                })
+                continue
+            }
+            $stack.Push($e.FullName)
+        }
+    }
+    $sorted = @($out.ToArray() | Sort-Object @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.path }; Ascending = $true })
+    if ($sorted.Count -gt $script:SyncWarnLimit) { $sorted = @($sorted[0..($script:SyncWarnLimit - 1)]) }
+    return $sorted
+}
+
 function Invoke-WorkSweep {
     # WH11: one locked file must never abort the sweep - keep ErrorActionPreference Continue
     # in this function, catch per item, and check $LASTEXITCODE for native calls.
