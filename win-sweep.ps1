@@ -3276,6 +3276,24 @@ $script:WorkDataDirs = @('acquire', 'examples', 'movies')
 $script:WorkDateDirPattern = '^\d{4}-\d{2}-\d{2}$'
 $script:WorkSourcePattern = '(?i)(^|[-_. ])(source|original|input|raw|orig)([-_. ]|$)'
 $script:WorkHardSystemSegments = @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information')
+# v0.6 VenvAudit + cloud-synced folder warnings (same rules as cleaner_core.py)
+$script:VenvKeyPackages = @('chess', 'pytest', 'numpy', 'pandas', 'scipy', 'torch', 'pymupdf', 'fitz', 'PIL', 'requests')
+$script:VenvPackageAliases = @{
+    'chess' = 'chess'; 'python_chess' = 'chess'; 'python-chess' = 'chess'
+    'pytest' = 'pytest'; '_pytest' = 'pytest'
+    'numpy' = 'numpy'; 'pandas' = 'pandas'; 'scipy' = 'scipy'; 'torch' = 'torch'
+    'pymupdf' = 'pymupdf'; 'fitz' = 'fitz'; 'pil' = 'PIL'; 'pillow' = 'PIL'; 'requests' = 'requests'
+}
+$script:SyncFolderMarkers = @('documents', '문서', 'onedrive', 'dropbox', 'google drive', '내 드라이브', 'my drive', 'icloud drive')
+$script:SyncRiskDirs = @{ '.git' = 'GIT_DIR'; 'target' = 'RUST_TARGET'; 'node_modules' = 'NODE_MODULES'; '.venv' = 'VENV'; 'venv' = 'VENV' }
+$script:SyncRiskAdvice = @{
+    'GIT_DIR' = 'git history inside a cloud-synced folder - keep the repo on a non-synced path (e.g. C:\Dev)'
+    'RUST_TARGET' = 'Rust build cache inside a cloud-synced folder - move the project out (e.g. C:\Dev), then delete it by hand'
+    'NODE_MODULES' = 'node dependency tree inside a cloud-synced folder - move the project out (e.g. C:\Dev)'
+    'VENV' = 'Python virtualenv inside a cloud-synced folder - reuse one shared venv outside the synced folder'
+}
+$script:SyncWarnSeverityBytes = 104857600
+$script:SyncWarnLimit = 25
 
 function Get-WorkPathSegmentsLower {
     param([string]$Path)
@@ -3362,6 +3380,52 @@ function Get-WorkFileCount {
         }
     }
     return $count
+}
+
+# --- v0.6 VenvAudit helpers (READ-ONLY: pyvenv.cfg version, key packages by site-packages name) ---
+
+function Get-VenvKeyPackages {
+    param([string]$SitePackages)
+    $found = @{}
+    if ([string]::IsNullOrWhiteSpace($SitePackages)) { return @() }
+    $entries = @()
+    try { $entries = @([System.IO.Directory]::GetFileSystemEntries($SitePackages)) } catch { return @() }
+    foreach ($p in $entries) {
+        $nl = [System.IO.Path]::GetFileName([string]$p).ToLowerInvariant()
+        if ($nl.EndsWith('.dist-info') -or $nl.EndsWith('.egg-info')) {
+            $dot = $nl.LastIndexOf('.')
+            if ($dot -gt 0) { $nl = $nl.Substring(0, $dot) }
+            $dash = $nl.IndexOf('-')
+            if ($dash -gt 0) { $nl = $nl.Substring(0, $dash) }
+        }
+        if ($script:VenvPackageAliases.ContainsKey($nl)) { $found[[string]$script:VenvPackageAliases[$nl]] = $true }
+    }
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in $script:VenvKeyPackages) { if ($found.ContainsKey([string]$k)) { $out.Add([string]$k) } }
+    return $out.ToArray()
+}
+
+function Get-VenvPythonVersion {
+    param([string]$VenvDir)
+    $cfg = Join-Path $VenvDir 'pyvenv.cfg'
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return 'unknown' }
+    $ver = ''
+    $info = ''
+    foreach ($line in @(Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue)) {
+        $text = [string]$line
+        $ix = $text.IndexOf('=')
+        if ($ix -lt 1) { continue }
+        $k = $text.Substring(0, $ix).Trim().ToLowerInvariant()
+        $v = $text.Substring($ix + 1).Trim()
+        if (($k -eq 'version') -and [string]::IsNullOrEmpty($ver)) { $ver = $v }
+        elseif (($k -eq 'version_info') -and [string]::IsNullOrEmpty($info)) {
+            $parts = @($v -split '\.')
+            if ($parts.Count -ge 3) { $info = ($parts[0..2] -join '.') } else { $info = $v }
+        }
+    }
+    if (-not [string]::IsNullOrEmpty($ver)) { return $ver }
+    if (-not [string]::IsNullOrEmpty($info)) { return $info }
+    return 'unknown'
 }
 
 function Invoke-WorkSweep {
