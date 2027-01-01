@@ -2811,5 +2811,101 @@ class WorkSweepTests(TempCase):
         self.assertIn("PROTECTED_SOURCE", buf2.getvalue())
 
 
+class VenvAuditTests(TempCase):
+    """v0.6 VenvAudit: read-only .venv inventory (MB, pyvenv.cfg version, key packages, duplicates)."""
+
+    def _venv(self, docs: str, rel: str, cfg: str, entries: list[str]) -> str:
+        v = os.path.join(docs, *rel.split("/"))
+        write_bytes(os.path.join(v, "Scripts", "python.exe"), b"p" * 512)
+        write_text(os.path.join(v, "pyvenv.cfg"), cfg)
+        for name in entries:
+            if name.endswith(".dist-info"):
+                write_bytes(os.path.join(v, "Lib", "site-packages", name, "METADATA"), b"m" * 100)
+            else:
+                write_bytes(os.path.join(v, "Lib", "site-packages", name, "__init__.py"), b"m" * 100)
+        return v
+
+    def test_inventory_sizes_versions_packages_and_duplicates(self):
+        docs = os.path.join(self.tmp, "Documents")
+        a = self._venv(docs, "OCR-Forge/.venv", "home = C:\\Python314\nversion = 3.14.2\n",
+                       ["pytest-8.3.4.dist-info", "numpy-2.1.0.dist-info", "fitz", "PIL",
+                        "requests-2.32.3.dist-info"])
+        b = self._venv(docs, "VANE-Q/.venv", "home = C:\\Python312\nversion_info = 3.12.10.final.0\n",
+                       ["numpy-1.26.0.dist-info", "pandas", "scipy"])
+        c = self._venv(docs, "verichess/.venv", "version = 3.12.10\n", ["chess-1.11.2.dist-info"])
+        r = cc.analyze_venv_audit([docs])
+        self.assertEqual(r["mode"], "VenvAudit")
+        self.assertTrue(r["read_only"])
+        self.assertEqual(r["count"], 3)
+        self.assertEqual(r["total_bytes"], sum(v["bytes"] for v in r["venvs"]))
+        self.assertEqual(r["total_mb"], round(r["total_bytes"] / 1048576.0, 1))
+        by = {v["path"]: v for v in r["venvs"]}
+        va, vb, vc = (by[os.path.abspath(p)] for p in (a, b, c))
+        self.assertEqual(va["python_version"], "3.14.2")
+        self.assertEqual(vb["python_version"], "3.12.10")
+        self.assertEqual(vc["python_version"], "3.12.10")
+        self.assertEqual(va["packages"], ["pytest", "numpy", "fitz", "PIL", "requests"])
+        self.assertEqual(vb["packages"], ["numpy", "pandas", "scipy"])
+        self.assertEqual(vc["packages"], ["chess"])
+        self.assertEqual(va["python"], os.path.join(va["path"], "Scripts", "python.exe"))
+        self.assertEqual([d["package"] for d in r["duplicates"]], ["numpy"])
+        self.assertEqual(r["duplicates"][0]["count"], 2)
+        self.assertIn("3 virtualenvs total", r["warnings"][0])
+        self.assertTrue(any(w.startswith("DUPLICATE numpy: installed in 2 venvs") for w in r["warnings"]))
+        # read-only: every fixture file is still there
+        for p in (a, b, c):
+            self.assertTrue(os.path.isfile(os.path.join(p, "Scripts", "python.exe")))
+            self.assertTrue(os.path.isfile(os.path.join(p, "pyvenv.cfg")))
+
+    def test_alias_names_posix_layout_and_depth_limit(self):
+        docs = os.path.join(self.tmp, "Documents")
+        v = os.path.join(docs, "proj", ".venv")
+        write_bytes(os.path.join(v, "bin", "python"), b"p" * 64)
+        write_text(os.path.join(v, "pyvenv.cfg"), "version_info = 3.11.9.final.0\n")
+        sp = os.path.join(v, "lib", "python3.11", "site-packages")
+        for name in ("PyMuPDF-1.24.0.dist-info", "python_chess-1.11.2.dist-info",
+                     "pillow-11.0.0.dist-info", "_pytest"):
+            write_bytes(os.path.join(sp, name, "f.bin"), b"z" * 10)
+        deep = self._venv(docs, "a/b/c/.venv", "version = 3.10.0\n", ["torch"])
+        r = cc.analyze_venv_audit([docs], max_depth=4)
+        self.assertEqual(r["count"], 2)
+        by = {x["path"]: x for x in r["venvs"]}
+        vv = by[os.path.abspath(v)]
+        self.assertEqual(vv["packages"], ["chess", "pytest", "pymupdf", "PIL"])
+        self.assertEqual(vv["python_version"], "3.11.9")
+        self.assertEqual(vv["python"], os.path.join(vv["path"], "bin", "python"))
+        self.assertTrue(vv["site_packages"])
+        self.assertIn(os.path.abspath(deep), by)
+        shallow = cc.analyze_venv_audit([docs], max_depth=2)
+        self.assertEqual([x["name"] for x in shallow["venvs"]], [".venv"])
+        self.assertNotIn(os.path.abspath(deep), [x["path"] for x in shallow["venvs"]])
+
+    def test_missing_root_pyvenv_only_venv_and_cli(self):
+        docs = os.path.join(self.tmp, "Documents")
+        bare = os.path.join(docs, "broken", ".venv")
+        write_text(os.path.join(bare, "pyvenv.cfg"), "version = 3.12.1\n")
+        missing = os.path.join(self.tmp, "nope")
+        r = cc.analyze_venv_audit([docs, missing])
+        self.assertEqual(r["count"], 1)
+        self.assertEqual(r["venvs"][0]["python_version"], "3.12.1")
+        self.assertEqual(r["venvs"][0]["packages"], [])
+        self.assertEqual(r["venvs"][0]["python"], "")
+        self.assertEqual(r["errors"], [f"ROOT_NOT_FOUND: {missing}"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["venv-audit", "--root", docs, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["count"], 1)
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cc.main(["venv-audit", "--root", docs])
+        self.assertEqual(rc2, 0)
+        text = buf2.getvalue()
+        self.assertIn("win-sweep VenvAudit (READ-ONLY)", text)
+        self.assertIn("READ-ONLY - nothing was created, moved or deleted.", text)
+        self.assertIn("py 3.12.1", text)
+
+
 if __name__ == "__main__":
     unittest.main()
