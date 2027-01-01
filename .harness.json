@@ -2,7 +2,7 @@
   "schema": "harness.pointer/v1",
   "lab": "win-sweep",
   "ssot_repo": "WhoSia/dispatch-hub",
-  "ssot_pin_sha": "130da8e7faf615cb7f1266701d7bf885906d9e23",
+  "ssot_pin_sha": "41414a5ab8c87d97cf040bdbf126f54c98ce9c99",
   "verify_cmd": ["python -B -m unittest -v test_cleaner_core.py", "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\ci-windows.ps1"],
   "lang_policy": "Windows PowerShell 5.1+ single-file tool (win-sweep.ps1) + Python 3.10+ stdlib reference core; no external modules",
   "forbidden": ["force-push", "AI trailers (Co-Authored-By)", "pushing .github/workflows/* (the App has no workflows permission)", "auto-delete, auto-kill or task registration without an explicit opt-in"]
