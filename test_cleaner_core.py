@@ -3101,6 +3101,63 @@ class MemCheckTests(unittest.TestCase):
         self.assertIn("Stop-Process -Id 30", orphan[0]["alert"])
         self.assertTrue(orphan[0]["report_only"])
 
+    def _snapshot(self):
+        procs = []
+        for i in range(15):
+            procs.append({
+                "pid": 1000 + i, "ppid": 1, "name": f"proc{i}.exe",
+                "working_set_mb": 100.0 * (i + 1), "private_mb": 50.0 * (i + 1),
+                "command_line": "python.exe C:\\long\\" + ("x" * 150) + f"\\tool{i}.py --flag",
+            })
+        procs.append({"pid": 2001, "ppid": 1, "name": "python.exe", "working_set_mb": 400.0,
+                      "command_line": "python auto_frontier.py"})
+        procs.append({"pid": 2002, "ppid": 1, "name": "python.exe", "working_set_mb": 350.0,
+                      "command_line": "python auto_frontier.py"})
+        procs.append({"pid": 2003, "ppid": 4242, "name": "stockfish.exe",
+                      "working_set_mb": 900.0, "private_mb": 700.0})
+        return {"timestamp": "2027-01-02T10:00:00Z", "total_mb": 16384.0, "free_mb": 1024.0,
+                "used_mb": 15360.0, "used_percent": 93.8, "commit_mb": 12000.0,
+                "commit_limit_mb": 20000.0, "processes": procs}
+
+    def test_memcheck_analysis_top12_ram_commit(self):
+        res = cc.analyze_memcheck(self._snapshot())
+        self.assertEqual((res["mode"], res["read_only"], res["report_only"]),
+                         ("MemCheck", True, True))
+        self.assertEqual(res["status"], "CRITICAL")
+        self.assertEqual((res["ram"]["total_gb"], res["ram"]["used_gb"], res["ram"]["free_gb"]),
+                         (16.0, 15.0, 1.0))
+        self.assertEqual(res["commit"]["percent"], 60.0)
+        self.assertEqual(len(res["top_processes"]), 12)
+        ws = [p["working_set_mb"] for p in res["top_processes"]]
+        self.assertEqual(ws, sorted(ws, reverse=True))
+        self.assertEqual(res["top_processes"][0]["pid"], 1014)
+        self.assertTrue(all(len(p["command_line_summary"]) <= 123 for p in res["top_processes"]))
+        self.assertTrue(res["top_processes"][0]["command_line_summary"].endswith("..."))
+        self.assertEqual(len(res["duplicate_workers"]), 1)
+        self.assertEqual([o["pid"] for o in res["orphan_engines"]], [2003])
+        self.assertEqual(len(res["alerts"]), 2)
+
+    def test_memcheck_render_and_cli(self):
+        res = cc.analyze_memcheck(self._snapshot())
+        text = cc.render_memcheck_report(res)
+        for needle in ("win-sweep MemCheck [CRITICAL]", "RAM: used 15.00 GB / 16.00 GB (93.8%)",
+                       "Commit/Pagefile: 12000 / 20000 MB (60.0%)", "Top 12 memory processes",
+                       "[DUPLICATE_WORKER]", "[ORPHAN_ENGINE]", "Stop-Process -Id 2001",
+                       "never kills processes"):
+            self.assertIn(needle, text)
+        d = tempfile.mkdtemp(prefix="win_sweep_mc_")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "mem.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(self._snapshot(), fh)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["memcheck", "--file", path, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["mode"], "MemCheck")
+        self.assertEqual(len(data["top_processes"]), 12)
+
 
 if __name__ == "__main__":
     unittest.main()
