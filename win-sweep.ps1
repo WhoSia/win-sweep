@@ -5060,6 +5060,7 @@ function Invoke-ArchiveVerifyMode {
 function Invoke-StatusMode {
     $snap = Get-MemorySnapshot -TopN 5
     $analysis = Resolve-MemoryAlerts -Snap $snap
+    $mc = Resolve-MemCheck -Snap (Get-MemCheckSnapshot)
     $disks = @(Get-DiskSummary)
     $highlights = Get-StorageHighlights
     $syncFolder = Find-WorkSyncRoot -Path $WorkRoot
@@ -5077,6 +5078,7 @@ function Invoke-StatusMode {
             timestamp = (Get-Date).ToString('o')
             memory = $snap
             analysis = $analysis
+            memcheck = $mc
             disks = $disks
             highlights = $highlights
             sync_folder = $syncFolder
@@ -5093,13 +5095,17 @@ function Invoke-StatusMode {
         $memLine += (' · commit {0:0.0}%' -f (([double]$snap.commit_mb / [double]$snap.commit_limit_mb) * 100.0))
     }
     $lines.Add($memLine + ('  [{0}]' -f $analysis.status))
-    $topParts = @($snap.top_processes | Select-Object -First 4 | ForEach-Object { '{0} {1:0} MB' -f $_.name, [double]$_.working_set_mb })
-    if ($topParts.Count -gt 0) { $lines.Add('  Top processes: ' + ($topParts -join ', ')) }
+    $lines.Add('Top 12 memory processes (WS MB / private MB / command line):')
+    foreach ($mp in @($mc.top_processes)) {
+        $lines.Add(('  {0,-22} PID {1,-6} WS {2,8:0} MB · private {3,8:0} MB · {4}' -f [string]$mp.name, [int]$mp.pid, [double]$mp.working_set_mb, [double]$mp.private_mb, [string]$mp.command_line_summary))
+    }
+    foreach ($ma in @($mc.alerts)) { $lines.Add('  ' + [string]$ma) }
     foreach ($a in @($analysis.alerts)) { $lines.Add('  ! ' + $a) }
     foreach ($k in @($analysis.kernel_compression)) {
         $lines.Add(('  i [Kernel Compression] {0} (PID {1}) {2:0} MB working set (private {3:0} MB) - Windows kernel memory compression (informational, not a runaway process)' -f $k.name, $k.pid, [double]$k.working_set_mb, [double]$k.private_mb))
     }
     foreach ($s in @($analysis.suggestions)) { $lines.Add('  -> ' + $s) }
+    $lines.Add('  ' + [string]$mc.note)
     foreach ($d in $disks) {
         $lines.Add(('Disk {0}: free {1:0.0} GB / {2:0.0} GB ({3:0.0}%)' -f $d.drive, [double]$d.free_gb, [double]$d.size_gb, [double]$d.free_percent))
     }
