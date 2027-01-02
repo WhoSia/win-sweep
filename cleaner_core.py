@@ -3164,7 +3164,14 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
                     if not e.is_file(follow_symlinks=False):
                         continue
                     nl = e.name.lower()
-                    if nl.endswith(".exe"):
+                    if is_lock_like(nl):
+                        _record_stale_lock(stale_locks, stale_lock_seen, e.path,
+                                           alive_pids=alive_pids, now_ts=now_ts,
+                                           lock_fresh_minutes=lock_fresh_minutes)
+                        continue
+                    if nl.endswith(WORK_ORPHAN_TMP_EXT):
+                        target = "ORPHAN_TMP"
+                    elif nl.endswith(".exe"):
                         target = "TEST_EXE"
                     elif os.path.splitext(nl)[1] in WORK_RENDER_EXTS:
                         target = "RENDER_CACHE"
@@ -3175,7 +3182,8 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
                     continue
                 age_days = round(max(0.0, (now_ts - st.st_mtime) / 86400.0), 2)
                 detail = ""
-                if target == "RENDER_CACHE" and protect_source_pdf and is_work_source_name(e.name):
+                if (target in ("RENDER_CACHE", "ORPHAN_TMP") and protect_source_pdf
+                        and is_work_source_name(e.name)):
                     cls = "PROTECTED_SOURCE"
                     reason = "PROTECTED_SOURCE_PDF"
                 else:
