@@ -3968,7 +3968,7 @@ function Invoke-WorkSweep {
     $emptySorted = @($emptyDateDirs.ToArray() | Sort-Object)
     $gitSorted = @($gitProtected.ToArray() | Sort-Object)
 
-    $prio = @{ 'PACKAGES' = 0; 'TEST_EXE' = 1; 'RENDER_CACHE' = 2 }
+    $prio = @{ 'PACKAGES' = 0; 'TEST_EXE' = 1; 'RENDER_CACHE' = 2; 'ORPHAN_TMP' = 3 }
     $candList = [System.Collections.Generic.List[object]]::new()
     $otherList = [System.Collections.Generic.List[object]]::new()
     foreach ($it in $items) {
@@ -3977,7 +3977,7 @@ function Invoke-WorkSweep {
     $candArr = @($candList.ToArray() | Sort-Object @{ Expression = { $prio[[string]$_.target] }; Ascending = $true }, @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.path }; Ascending = $true })
     $otherArr = @($otherList.ToArray() | Sort-Object @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.path }; Ascending = $true })
     $targetRows = [System.Collections.Generic.List[object]]::new()
-    foreach ($tn in @('PACKAGES', 'TEST_EXE', 'RENDER_CACHE')) {
+    foreach ($tn in @('PACKAGES', 'TEST_EXE', 'RENDER_CACHE', 'ORPHAN_TMP')) {
         $cnt = 0
         $b = [long]0
         foreach ($c in $candArr) { if ([string]$c.target -eq $tn) { $cnt++; $b += [long]$c.bytes } }
@@ -4005,6 +4005,8 @@ function Invoke-WorkSweep {
     $syncWarnCount = $syncWarnArr.Count
     $syncWarnBytes = [long]0
     foreach ($sw in $syncWarnArr) { $syncWarnBytes += [long]$sw.bytes }
+    $staleLockArr = @($staleLocks.ToArray() | Sort-Object @{ Expression = { [string]$_.path }; Ascending = $true })
+    $gitDiagArr = @(Get-GitLockDiagnostics -Root $rootFull)
     $noteTxt = 'DRY-RUN - nothing was moved. Pass -Apply to recycle safe candidates (Recycle Bin default).'
     $result = [pscustomobject]@{
         mode = 'WorkSweep'; work_root = $rootFull
@@ -4016,6 +4018,8 @@ function Invoke-WorkSweep {
         candidate_count = $candArr.Count; candidate_bytes = $candBytes
         protected_count = $protCount; in_use_count = $inUseCount
         git_protected = @($gitSorted); empty_date_folders = @($emptySorted)
+        stale_locks = @($staleLockArr); stale_lock_count = $staleLockArr.Count
+        git_diagnostics = @($gitDiagArr); git_diagnostic_count = $gitDiagArr.Count
         sync_root = $syncRoot; sync_marker = $syncMarker; sync_warnings = @($syncWarnArr)
         sync_warning_count = [int]$syncWarnCount; sync_warning_bytes = [long]$syncWarnBytes
         deleted_count = 0; deleted_bytes = [long]0; locked_count = 0; failed_count = 0
