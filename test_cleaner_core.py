@@ -3258,6 +3258,39 @@ class WorkSweepV07Tests(TempCase):
         self.assertEqual(len(os.listdir(bin_dir)), 2)
         self.assertTrue(os.path.exists(os.path.join(root, "2027-01-02", "poly", "work", "source.pdf.tmp")))
 
+    def test_stale_locks_and_git_diagnostics_are_report_only(self):
+        root = os.path.join(self.tmp, "Codex")
+        proj = os.path.join(root, "2027-01-02", "poly")
+        w = os.path.join(proj, "work")
+        write_text(os.path.join(proj, ".auto_frontier.lock"), '{"pid": 4242}')
+        write_text(os.path.join(w, ".run.7777.lock"), "")
+        write_text(os.path.join(w, "live.lock"), '{"pid": 1111}')
+        write_text(os.path.join(root, "2027-01-02", "repo", ".git", "gc.log"), "gc failed")
+        write_text(os.path.join(root, "2027-01-02", "repo", ".git", "index.lock"), "")
+        age_tree(root, 240)
+        plan = cc.plan_work_sweep(root, alive_pids={1111})
+        locks = {r["name"]: r for r in plan["stale_locks"]}
+        self.assertEqual(sorted(locks), [".auto_frontier.lock", ".run.7777.lock"])
+        self.assertEqual((locks[".auto_frontier.lock"]["pid"], locks[".auto_frontier.lock"]["reason"]),
+                         (4242, "DEAD_PID"))
+        self.assertEqual((locks[".run.7777.lock"]["pid"], locks[".run.7777.lock"]["reason"]),
+                         (7777, "DEAD_PID"))
+        self.assertEqual(plan["stale_lock_count"], 2)
+        self.assertEqual(sorted(g["kind"] for g in plan["git_diagnostics"]), ["GC_LOG", "INDEX_LOCK"])
+        self.assertTrue(all(g["advice"] == "git -c gc.auto=0 pull" for g in plan["git_diagnostics"]))
+        self.assertEqual(plan["candidate_count"], 0)
+        names = [i["name"] for i in plan["items"]]
+        for lock_name in (".auto_frontier.lock", ".run.7777.lock", "live.lock"):
+            self.assertNotIn(lock_name, names)
+        text = cc.render_work_sweep_report(plan)
+        for needle in ("[REPORT_ONLY: STALE_LOCK]", "[REPORT_ONLY: GIT_LOCK]",
+                       "git -c gc.auto=0 pull", "DEAD_PID"):
+            self.assertIn(needle, text)
+        res = cc.execute_work_sweep(plan, apply=True, recycle_fn=lambda p: (_ for _ in ()).throw(AssertionError(p)))
+        self.assertEqual(res["deleted_count"], 0)
+        self.assertTrue(os.path.exists(os.path.join(proj, ".auto_frontier.lock")))
+        self.assertTrue(os.path.exists(os.path.join(w, ".run.7777.lock")))
+
 
 if __name__ == "__main__":
     unittest.main()
