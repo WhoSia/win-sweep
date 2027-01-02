@@ -1329,6 +1329,35 @@ def detect_duplicate_workers(processes: list[dict]) -> list[dict]:
     return out
 
 
+ORPHAN_ENGINE_PREFIX = "stockfish"
+
+
+def detect_orphan_engines(processes: list[dict]) -> list[dict]:
+    """Parentless stockfish* engine processes ([ORPHAN_ENGINE]).
+    REPORT ONLY - win-sweep never kills a process."""
+    pids = {_proc_int(p, "pid") for p in processes if _proc_int(p, "pid") > 0}
+    out: list[dict] = []
+    for p in processes:
+        pid = _proc_int(p, "pid")
+        ppid = _proc_int(p, "ppid")
+        name = str(p.get("name", "") or "")
+        if pid <= 0 or ppid <= 0 or ppid == pid or ppid in pids:
+            continue
+        if not name.lower().startswith(ORPHAN_ENGINE_PREFIX):
+            continue
+        ws = round(_proc_float(p, "working_set_mb"), 1)
+        priv = round(_proc_float(p, "private_mb"), 1)
+        out.append({
+            "name": name, "pid": pid, "ppid": ppid, "working_set_mb": ws,
+            "private_mb": priv, "start": str(p.get("start", "") or ""),
+            "report_only": True,
+            "alert": (f"[ORPHAN_ENGINE] {name} PID {pid} (parent {ppid} gone) {ws:.0f} MB"
+                      f" - stop it yourself: Stop-Process -Id {pid}"),
+        })
+    out.sort(key=lambda r: (-r["working_set_mb"], r["pid"]))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 8b. v0.2 monitors (StorageMonitor v2.1 · MemoryMonitor v1.2 · ArchiveVerify · TempDryRun)
 # ---------------------------------------------------------------------------
