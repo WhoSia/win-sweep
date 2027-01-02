@@ -910,6 +910,85 @@ function Get-MemCheckSnapshot {
     }
 }
 
+function Resolve-MemCheck {
+    param([Parameter(Mandatory = $true)]$Snap)
+    $totalMb = [double]$Snap.total_mb; $freeMb = [double]$Snap.free_mb
+    $usedMb = [double]$Snap.used_mb; $usedPct = [double]$Snap.used_percent
+    $freeGiB = $freeMb / 1024.0
+    $pressure = 'OK'
+    if ($usedPct -ge [double]$CritUsedPercent -or $freeGiB -lt [double]$CritFreeGiB) { $pressure = 'CRITICAL' }
+    elseif ($usedPct -ge [double]$WarnUsedPercent -or $freeGiB -lt [double]$WarnFreeGiB) { $pressure = 'WARN' }
+    $commitPct = $null
+    if ($null -ne $Snap.commit_mb -and $null -ne $Snap.commit_limit_mb -and [double]$Snap.commit_limit_mb -gt 0) {
+        $commitPct = [math]::Round(([double]$Snap.commit_mb / [double]$Snap.commit_limit_mb) * 100.0, 1)
+    }
+    $procs = @($Snap.processes)
+    $pidSet = @{}
+    foreach ($p in $procs) { if ([int]$p.pid -gt 0) { $pidSet[[int]$p.pid] = $true } }
+    $workers = @{}
+    $orphans = [System.Collections.Generic.List[object]]::new()
+    $seenPid = @{}
+    foreach ($p in $procs) {
+        $procId = [int]$p.pid
+        if ($procId -le 0 -or $seenPid.ContainsKey($procId)) { continue }
+        $seenPid[$procId] = $true
+        $scriptName = Get-WorkerScriptName -CommandLine ([string]$p.command_line)
+        if (-not [string]::IsNullOrEmpty($scriptName)) {
+            if (-not $workers.ContainsKey($scriptName)) { $workers[$scriptName] = [System.Collections.Generic.List[object]]::new() }
+            $workers[$scriptName].Add($p)
+        }
+        $name = [string]$p.name
+        $ppid = [int]$p.ppid
+        if ($ppid -gt 0 -and $ppid -ne $procId -and (-not $pidSet.ContainsKey($ppid)) -and $name.ToLowerInvariant().StartsWith('stockfish')) {
+            $ws = [double]$p.working_set_mb
+            $orphans.Add([pscustomobject]@{
+                name = $name; pid = $procId; ppid = $ppid; working_set_mb = $ws; private_mb = [double]$p.private_mb
+                start = [string]$p.start; report_only = $true
+                alert = ('[ORPHAN_ENGINE] {0} PID {1} (parent {2} gone) {3:0} MB - stop it yourself: Stop-Process -Id {1}' -f $name, $procId, $ppid, $ws)
+            })
+        }
+    }
+    $dupList = [System.Collections.Generic.List[object]]::new()
+    foreach ($w in $script:WorkerScriptNames) {
+        $wn = [string]$w
+        if (-not $workers.ContainsKey($wn)) { continue }
+        $members = $workers[$wn]
+        if ($members.Count -lt 2) { continue }
+        $pids = @($members | ForEach-Object { [int]$_.pid } | Sort-Object)
+        $wsSum = 0.0
+        foreach ($m in $members) { $wsSum += [double]$m.working_set_mb }
+        $dupList.Add([pscustomobject]@{
+            script = $wn; count = $pids.Count; pids = @($pids); working_set_mb = [math]::Round($wsSum, 1); report_only = $true
+            alert = ('[DUPLICATE_WORKER] {0} x{1} PIDs {2} - stop one yourself: Stop-Process -Id {3}' -f $wn, $pids.Count, ($pids -join ', '), $pids[0])
+        })
+    }
+    $orphanSorted = @($orphans.ToArray() | Sort-Object @{ Expression = { [double]$_.working_set_mb }; Descending = $true }, @{ Expression = { [int]$_.pid }; Ascending = $true })
+    $alerts = [System.Collections.Generic.List[string]]::new()
+    foreach ($d in $dupList.ToArray()) { $alerts.Add([string]$d.alert) }
+    foreach ($o in $orphanSorted) { $alerts.Add([string]$o.alert) }
+    $topArr = @($procs | Sort-Object @{ Expression = { [double]$_.working_set_mb }; Descending = $true }, @{ Expression = { [int]$_.pid }; Ascending = $true } | Select-Object -First $script:MemCheckTopN)
+    $topList = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in $topArr) {
+        $topList.Add([pscustomobject]@{
+            name = [string]$p.name; pid = [int]$p.pid; working_set_mb = [double]$p.working_set_mb
+            private_mb = [double]$p.private_mb
+            command_line_summary = (Get-CommandLineSummary -CommandLine ([string]$p.command_line) -MaxLen $script:MemCheckCmdMax)
+        })
+    }
+    return [pscustomobject]@{
+        mode = 'MemCheck'; read_only = $true; report_only = $true; timestamp = [string]$Snap.timestamp; status = $pressure
+        ram = [pscustomobject]@{
+            total_gb = [math]::Round($totalMb / 1024.0, 2); used_gb = [math]::Round($usedMb / 1024.0, 2)
+            free_gb = [math]::Round($freeMb / 1024.0, 2); used_percent = $usedPct
+            total_mb = [math]::Round($totalMb, 1); used_mb = [math]::Round($usedMb, 1); free_mb = [math]::Round($freeMb, 1)
+        }
+        commit = [pscustomobject]@{ used_mb = $Snap.commit_mb; limit_mb = $Snap.commit_limit_mb; percent = $commitPct }
+        top_processes = $topList.ToArray()
+        duplicate_workers = $dupList.ToArray(); orphan_engines = $orphanSorted
+        alerts = $alerts.ToArray(); note = $script:MemCheckNote
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 4. Single-pass storage scanner + classification
 # ---------------------------------------------------------------------------
