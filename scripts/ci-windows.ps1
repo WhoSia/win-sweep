@@ -1557,6 +1557,63 @@ Invoke-Stage -Name 'WorkSweep sync-folder warnings + Status note (report only)' 
     Assert-Contains $t3 'cloud-synced folder'
 }
 
+Invoke-Stage -Name 'Build WorkSweep v0.7 fixture (orphan tmp, stale locks, .git locks)' -Body {
+    $ws7 = Join-Path $stateDir 'worksweep-v07-fixture'
+    if (Test-Path -LiteralPath $ws7) { Remove-Item -LiteralPath $ws7 -Recurse -Force }
+    $proj = Join-Path $ws7 '2027-01-02\poly'
+    $w = Join-Path $proj 'work'
+    New-Item -ItemType Directory -Force -Path $w | Out-Null
+    $ascii = [System.Text.Encoding]::ASCII
+    [System.IO.File]::WriteAllText((Join-Path $w 'best.engine.json.tmp'), ('t' * 120), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'net.bin.tmp'), ('t' * 80), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'source.pdf.tmp'), ('t' * 50), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'fresh.tmp'), ('t' * 10), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'notes.txt'), 'n', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w '.run.7777.lock'), '', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $w 'live.lock'), ('{"pid": ' + $PID + '}'), $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $proj '.auto_frontier.lock'), '{"pid": 999999}', $ascii)
+    $repoGit = Join-Path $ws7 '2027-01-02\repo\.git'
+    New-Item -ItemType Directory -Force -Path $repoGit | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $repoGit 'gc.log'), 'gc failed', $ascii)
+    [System.IO.File]::WriteAllText((Join-Path $repoGit 'index.lock'), '999998', $ascii)
+    Get-ChildItem -LiteralPath $ws7 -Recurse -Force | ForEach-Object {
+        $_.LastWriteTime = (Get-Date).AddDays(-10)
+        $_.CreationTime = (Get-Date).AddDays(-10)
+    }
+    (Get-Item -LiteralPath $w).LastWriteTime = (Get-Date).AddDays(-10)
+    (Get-Item -LiteralPath (Join-Path $w 'fresh.tmp')).LastWriteTime = (Get-Date)
+    Write-Host "worksweep v0.7 fixture: $ws7"
+}
+
+Invoke-Stage -Name 'WorkSweep v0.7 dry-run (ORPHAN_TMP candidates, stale/git lock report only)' -Body {
+    $ws7 = Join-Path $stateDir 'worksweep-v07-fixture'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws7, '-AuditDir', $auditDir, '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.candidate_count -ne 2) { throw ("expected 2 ORPHAN_TMP candidates, got " + $obj.candidate_count) }
+    foreach ($n in @('best.engine.json.tmp', 'net.bin.tmp')) {
+        $hit = @($obj.candidates | Where-Object { [string]$_.name -eq $n })[0]
+        if ($null -eq $hit -or [string]$hit.target -ne 'ORPHAN_TMP') { throw ('expected ORPHAN_TMP candidate ' + $n) }
+    }
+    if ([int]$obj.stale_lock_count -ne 2) { throw ("expected 2 stale locks, got " + $obj.stale_lock_count) }
+    foreach ($sl in @($obj.stale_locks)) {
+        if ([string]$sl.reason -ne 'DEAD_PID' -or [string]$sl.action -ne 'report_only' -or $sl.delete_candidate -eq $true) { throw ('stale lock fields wrong: ' + [string]$sl.path) }
+        if ([string]$sl.name -eq 'live.lock') { throw 'live PID lock must not be reported stale' }
+    }
+    $gits = @($obj.git_diagnostics)
+    if ([int]$obj.git_diagnostic_count -ne 2 -or $gits.Count -ne 2) { throw ("expected 2 git diagnostics, got " + $obj.git_diagnostic_count) }
+    foreach ($gd in $gits) {
+        if ([string]$gd.advice -ne 'git -c gc.auto=0 pull' -or [string]$gd.action -ne 'report_only') { throw ('git diagnostic fields wrong: ' + [string]$gd.path) }
+    }
+    foreach ($it in @($obj.items)) {
+        if ([string]$it.name -match '\.(lock|lck|pid)$') { throw ('lock leaked into items: ' + [string]$it.path) }
+    }
+    $t2 = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws7, '-AuditDir', $auditDir)
+    Assert-Contains $t2 '[REPORT_ONLY: STALE_LOCK]'
+    Assert-Contains $t2 '[REPORT_ONLY: GIT_LOCK]'
+    Assert-Contains $t2 'git -c gc.auto=0 pull'
+    Assert-Contains $t2 'target ORPHAN_TMP'
+}
+
 # -----------------------------------------------------------------------------
 # 3. Python reference core
 # -----------------------------------------------------------------------------
