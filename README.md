@@ -191,10 +191,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode WorkSw
 - **VenvAudit** finds folders that hold `Scripts\python.exe` (or `bin/python`) / `pyvenv.cfg` under `-VenvRoots` (default: `Documents` plus `.venvs` when it exists; `-VenvMaxDepth 4`), sizes the whole folder, reads `version` / `version_info` from `pyvenv.cfg` (no interpreter is started) and matches the key packages by `site-packages` folder / dist-info name. Duplicate packages across venvs and the multi-venv total print as `!` warnings. READ-ONLY.
 - **Cloud-synced folder warnings**: a WorkRoot under `Documents`, OneDrive, Dropbox, Google Drive or iCloud Drive makes WorkSweep walk that synced folder read-only for `.git` / `target` / `node_modules` / `.venv` (`[SYNC_FOLDER]` + `[REPORT_ONLY: SYNC_FOLDER_WARNING]`; JSON `sync_root`, `sync_marker`, `sync_warnings`, `sync_warning_count`, `sync_warning_bytes`; `severity` WARN at ≥100 MiB, top 25 by size). `Status` prints the same path-level note (`i [SYNC_FOLDER]`, JSON `sync_folder`). These entries are never candidates and `-Apply` never touches them.
 
+### v0.7 MemCheck + orphan tmp/stale lock/git lock audits — paste these lines
+
+```powershell
+# 1) READ-ONLY RAM pressure: RAM/Commit GB %, top 12 with cmdline, duplicate workers + orphan engines
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode MemCheck
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode MemCheck -Json
+# 2) Status shows the same MemCheck block
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode Status
+# 3) WorkSweep dry-run: orphan *.tmp candidates + report-only stale locks and .git lock diagnostics
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode WorkSweep -WorkRoot "C:\Users\kimwo\Documents\Codex"
+# 4) Recycle only safe ORPHAN_TMP candidates (locks are never deleted)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win-sweep.ps1 -Mode WorkSweep -WorkRoot "C:\Users\kimwo\Documents\Codex" -Apply
+```
+
+- **MemCheck** (100% READ-ONLY): physical RAM (used/free/total GB and %), Commit/Pagefile % (`commit_mb`/`commit_limit_mb`), top 12 processes (name, PID, WS MB, private MB, command-line summary) and report-only alerts — `[DUPLICATE_WORKER]` (same `auto_frontier.py` or `run_stockfish_todo.py` under 2+ PIDs) and `[ORPHAN_ENGINE]` (parentless `stockfish*`); each alert prints one `Stop-Process -Id <PID>` hint for you to choose. It never kills a process. JSON fields: `ram`, `commit`, `top_processes`, `duplicate_workers`, `orphan_engines`, `alerts`, `note`. `Status` prints the same block (`memcheck` in JSON).
+- **WorkSweep v0.7**: old orphan `*.tmp` files under `work` (e.g. `*.engine.json.tmp`, `*.bin.tmp`) become `ORPHAN_TMP` candidates (dry-run default; `-Apply` recycles; source-like names stay `PROTECTED_SOURCE`). `*.lock`/`*.lck`/`*.pid` files are `[REPORT_ONLY: STALE_LOCK]` (recorded PID is dead or mtime > 60 min; JSON `stale_locks`, never candidates, never deleted). `.git` lock findings are `[REPORT_ONLY: GIT_LOCK]` (`gc.log`, `gc.pid`, `index.lock`, `objects/pack/tmp_*`; JSON `git_diagnostics`; safe advice `git -c gc.auto=0 pull`).
+
 ### Any OS — Python 3.10+ reference core (no dependencies)
 
 ```bash
-python3 -B -m unittest -v test_cleaner_core.py          # 179 tests
+python3 -B -m unittest -v test_cleaner_core.py          # 193 tests
 python3 -B benchmark_cleaner.py                          # synthetic benchmark (temp tree removed on exit)
 
 python3 -B cleaner_core.py scan --root ~/Projects --snapshot-dir ~/.win_sweep/snapshots
@@ -222,6 +239,7 @@ python3 -B cleaner_core.py hygiene --emit-scheduled-task-script          # opt-i
 python3 -B cleaner_core.py repo-audit --documents-root ~/Documents --json  # v0.4 report-only duplicates
 python3 -B cleaner_core.py work-sweep --work-root ~/Documents/Codex --json  # v0.5 WorkSweep plan (dry-run)
 python3 -B cleaner_core.py venv-audit --root ~/Documents --json          # v0.6 read-only .venv inventory
+python3 -B cleaner_core.py memcheck --file memcheck.json --json          # v0.7 read-only RAM/worker/engine report
 ```
 
 ## Modes (`win-sweep.ps1`)
