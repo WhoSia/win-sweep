@@ -2892,7 +2892,8 @@ def detect_git_lock_diagnostics(root: str, *, max_depth: int = 8,
 DEFAULT_WORK_ROOT = r"C:\Users\kimwo\Documents\Codex"
 DEFAULT_WORK_MIN_AGE_DAYS = 7.0
 WORK_MIN_AGE_FLOOR_DAYS = 1.0
-WORK_TARGET_PRIORITY = ("PACKAGES", "TEST_EXE", "RENDER_CACHE")
+WORK_TARGET_PRIORITY = ("PACKAGES", "TEST_EXE", "RENDER_CACHE", "ORPHAN_TMP")
+WORK_ORPHAN_TMP_EXT = ".tmp"
 _WORK_TARGET_INDEX = {name: idx for idx, name in enumerate(WORK_TARGET_PRIORITY)}
 WORK_RENDER_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".pdf", ".svg")
 WORK_OUTPUT_SEGMENTS = ("outputs", "output")
@@ -2906,6 +2907,19 @@ _WORK_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WORK_SOURCE_RE = re.compile(r"(^|[-_. ])(source|original|input|raw|orig)([-_. ]|$)", re.IGNORECASE)
 _WORK_HARD_SYSTEM_SEGMENTS = ("windows", "program files", "program files (x86)", "programdata",
                               "$recycle.bin", "system volume information")
+
+
+def _record_stale_lock(rows: list[dict], seen: set[str], path: str, *,
+                       alive_pids: Optional[Iterable[int]], now_ts: float,
+                       lock_fresh_minutes: float) -> None:
+    key = os.path.normcase(os.path.abspath(path))
+    if key in seen:
+        return
+    row = classify_stale_lock(path, alive_pids=alive_pids, now=now_ts,
+                              lock_fresh_minutes=lock_fresh_minutes)
+    if row is not None:
+        seen.add(key)
+        rows.append(row)
 
 
 def clamp_work_min_age_days(value: float) -> float:
