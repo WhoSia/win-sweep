@@ -2758,6 +2758,68 @@ def render_temp_clean_report(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 8b1b. v0.7 stale lock / orphan tmp / .git lock diagnostics (REPORT ONLY / dry-run)
+# ---------------------------------------------------------------------------
+
+DEFAULT_LOCK_FRESH_MINUTES = 60.0
+STALE_LOCK_ADVICE = ("confirm no process owns this lock, then remove it yourself "
+                     "(win-sweep never deletes locks)")
+GIT_LOCK_ADVICE = "git -c gc.auto=0 pull"
+GIT_DIAG_LIMIT = 25
+_LOCK_PID_CONTENT_RE = re.compile(r'(?i)"?pid"?\s*[:=]\s*(\d+)')
+_LOCK_PID_NAME_RE = re.compile(r"\.(\d{1,7})\.(?:lock|lck|pid)$", re.IGNORECASE)
+
+
+def parse_lock_pid(path: str) -> int:
+    """PID recorded in a lock file (content `{"pid": N}`, `pid=N`, bare N, or
+    name.N.lock). Returns 0 when no PID is recorded."""
+    text = ""
+    try:
+        with open(path, "rb") as fh:
+            text = fh.read(512).decode("utf-8", errors="replace").strip()
+    except OSError:
+        text = ""
+    if text:
+        m = _LOCK_PID_CONTENT_RE.search(text)
+        if m:
+            return int(m.group(1))
+        if re.fullmatch(r"\d{1,10}", text):
+            return int(text)
+    m2 = _LOCK_PID_NAME_RE.search(os.path.basename(path))
+    if m2:
+        return int(m2.group(1))
+    return 0
+
+
+def classify_stale_lock(path: str, *, alive_pids: Optional[Iterable[int]] = None,
+                        now: Optional[float] = None,
+                        lock_fresh_minutes: float = DEFAULT_LOCK_FRESH_MINUTES) -> Optional[dict]:
+    """Return a report-only STALE_LOCK row, else None. A lock is stale when it
+    records a PID that is not alive (alive_pids supplied) or when its mtime is
+    older than lock_fresh_minutes (no live owner check available / no PID).
+    Usually never deleted - win-sweep only reports it."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    age_min = max(0.0, (now_ts - st.st_mtime) / 60.0)
+    lock_pid = parse_lock_pid(path)
+    if lock_pid > 0 and alive_pids is not None:
+        if int(lock_pid) in {int(x) for x in alive_pids}:
+            return None
+        reason = "DEAD_PID"
+    elif age_min > float(lock_fresh_minutes):
+        reason = "STALE_AGE"
+    else:
+        return None
+    return {"path": path, "name": os.path.basename(path), "pid": lock_pid,
+            "age_minutes": round(age_min, 1), "reason": reason,
+            "action": "report_only", "delete_candidate": False,
+            "advice": STALE_LOCK_ADVICE}
+
+
+# ---------------------------------------------------------------------------
 # 8b2. v0.5 WorkSweep (agent/project work folders: packages, render cache, test .exe)
 #      outputs/ and .git-repo source are NEVER touched; IN_USE_SKIPPED default ON.
 # ---------------------------------------------------------------------------
