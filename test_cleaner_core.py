@@ -3054,5 +3054,53 @@ class SyncFolderWarningTests(TempCase):
         self.assertEqual((off["sync_audit"], off["sync_root"], off["sync_warning_count"]), (False, "", 0))
 
 
+class MemCheckTests(unittest.TestCase):
+    """v0.7 MemCheck: RAM pressure, duplicate workers, orphan stockfish engines (report only)."""
+
+    def test_duplicate_workers_detected_for_known_scripts(self):
+        procs = [
+            {"pid": 222, "ppid": 1, "name": "python.exe", "working_set_mb": 300.0,
+             "command_line": r"python.exe C:\work\auto_frontier.py --wave 7"},
+            {"pid": 111, "ppid": 1, "name": "python.exe", "working_set_mb": 250.0,
+             "command_line": 'python.exe "C:\\work\\auto_frontier.py" --wave 8'},
+            {"pid": 333, "ppid": 1, "name": "python.exe", "working_set_mb": 90.0,
+             "command_line": "python.exe run_stockfish_todo.py"},
+            {"pid": 444, "ppid": 1, "name": "python.exe", "working_set_mb": 10.0,
+             "command_line": "python.exe other_tool.py"},
+        ]
+        dup = cc.detect_duplicate_workers(procs)
+        self.assertEqual(len(dup), 1)
+        self.assertEqual(dup[0]["script"], "auto_frontier.py")
+        self.assertEqual(dup[0]["pids"], [111, 222])
+        self.assertEqual(dup[0]["count"], 2)
+        self.assertIn("[DUPLICATE_WORKER]", dup[0]["alert"])
+        self.assertIn("Stop-Process -Id 111", dup[0]["alert"])
+        self.assertTrue(dup[0]["report_only"])
+
+    def test_worker_name_boundary_matching(self):
+        self.assertEqual(cc.worker_script_name(r"C:\x\auto_frontier.py --a"), "auto_frontier.py")
+        self.assertEqual(cc.worker_script_name("python run_stockfish_todo.py"), "run_stockfish_todo.py")
+        self.assertEqual(cc.worker_script_name("python my_auto_frontier.py"), "")
+        self.assertEqual(cc.worker_script_name("python auto_frontier.py.bak"), "")
+        self.assertEqual(cc.worker_script_name(""), "")
+        single = [{"pid": 9, "command_line": "python auto_frontier.py"}]
+        self.assertEqual(cc.detect_duplicate_workers(single), [])
+
+    def test_orphan_stockfish_engine_detected_alive_parent_ignored(self):
+        procs = [
+            {"pid": 10, "ppid": 1, "name": "explorer.exe", "working_set_mb": 100.0},
+            {"pid": 20, "ppid": 10, "name": "stockfish-windows-x86-64.exe",
+             "working_set_mb": 1200.0, "private_mb": 900.0},
+            {"pid": 30, "ppid": 999, "name": "stockfish.exe", "working_set_mb": 800.0,
+             "private_mb": 500.0},
+            {"pid": 31, "ppid": 999, "name": "notepad.exe", "working_set_mb": 5.0},
+        ]
+        orphan = cc.detect_orphan_engines(procs)
+        self.assertEqual([o["pid"] for o in orphan], [30])
+        self.assertIn("[ORPHAN_ENGINE]", orphan[0]["alert"])
+        self.assertIn("Stop-Process -Id 30", orphan[0]["alert"])
+        self.assertTrue(orphan[0]["report_only"])
+
+
 if __name__ == "__main__":
     unittest.main()
