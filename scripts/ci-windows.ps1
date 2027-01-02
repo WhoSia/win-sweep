@@ -1614,6 +1614,21 @@ Invoke-Stage -Name 'WorkSweep v0.7 dry-run (ORPHAN_TMP candidates, stale/git loc
     Assert-Contains $t2 'target ORPHAN_TMP'
 }
 
+Invoke-Stage -Name 'WorkSweep v0.7 -Apply recycles only ORPHAN_TMP (locks/source survive)' -Body {
+    $ws7 = Join-Path $stateDir 'worksweep-v07-fixture'
+    $proj = Join-Path $ws7 '2027-01-02\poly'
+    $w = Join-Path $proj 'work'
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'WorkSweep', '-WorkRoot', $ws7, '-AuditDir', $auditDir, '-Apply', '-Json')
+    $obj = $t | ConvertFrom-Json
+    if ([int]$obj.deleted_count -ne 2 -or $obj.applied -ne $true) { throw ("expected 2 recycled ORPHAN_TMP items, got " + $obj.deleted_count) }
+    if (Test-Path -LiteralPath (Join-Path $w 'best.engine.json.tmp')) { throw 'ORPHAN_TMP candidate was not recycled' }
+    foreach ($keep in @('source.pdf.tmp', 'fresh.tmp', '.run.7777.lock', 'live.lock')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $w $keep))) { throw ('apply touched protected/lock file: ' + $keep) }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $proj '.auto_frontier.lock'))) { throw 'apply touched .auto_frontier.lock' }
+    if (-not (Test-Path -LiteralPath (Join-Path $ws7 '2027-01-02\repo\.git\gc.log'))) { throw 'apply touched .git/gc.log' }
+}
+
 # -----------------------------------------------------------------------------
 # 3. Python reference core
 # -----------------------------------------------------------------------------
