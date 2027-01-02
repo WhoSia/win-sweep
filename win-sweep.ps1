@@ -989,6 +989,33 @@ function Resolve-MemCheck {
     }
 }
 
+function Format-MemCheckReport {
+    param([Parameter(Mandatory = $true)]$Result)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $ram = $Result.ram; $cm = $Result.commit
+    $lines.Add(('=== win-sweep MemCheck [{0}] {1} ===' -f [string]$Result.status, [string]$Result.timestamp))
+    $lines.Add(('RAM: used {0:0.00} GB / {1:0.00} GB ({2:0.0}%) · free {3:0.00} GB' -f [double]$ram.used_gb, [double]$ram.total_gb, [double]$ram.used_percent, [double]$ram.free_gb))
+    if ($null -ne $cm.used_mb -and $null -ne $cm.limit_mb) {
+        $pctTxt = ''
+        if ($null -ne $cm.percent) { $pctTxt = (' ({0:0.0}%)' -f [double]$cm.percent) }
+        $lines.Add(('Commit/Pagefile: {0:0} / {1:0} MB{2}' -f [double]$cm.used_mb, [double]$cm.limit_mb, $pctTxt))
+    }
+    $lines.Add('Top 12 memory processes (WS MB / private MB / command line):')
+    foreach ($p in @($Result.top_processes)) {
+        $lines.Add(('  {0,-22} PID {1,-6} WS {2,8:0} MB · private {3,8:0} MB · {4}' -f [string]$p.name, [int]$p.pid, [double]$p.working_set_mb, [double]$p.private_mb, [string]$p.command_line_summary))
+    }
+    foreach ($a in @($Result.alerts)) { $lines.Add('  ' + [string]$a) }
+    $lines.Add('  ' + [string]$Result.note)
+    return ($lines -join "`n")
+}
+
+function Invoke-MemCheckMode {
+    $snap = Get-MemCheckSnapshot
+    $result = Resolve-MemCheck -Snap $snap
+    if ($Json) { Write-Output ($result | ConvertTo-Json -Depth 7); return }
+    Write-Output (Format-MemCheckReport -Result $result)
+}
+
 # ---------------------------------------------------------------------------
 # 4. Single-pass storage scanner + classification
 # ---------------------------------------------------------------------------
@@ -5226,6 +5253,7 @@ switch ($Mode) {
     'TempClean'      { Invoke-TempClean }
     'WorkSweep'      { Invoke-WorkSweep }
     'VenvAudit'      { Invoke-VenvAudit }
+    'MemCheck'       { Invoke-MemCheckMode }
     'Hygiene'        { Invoke-Hygiene }
     'RepoAudit'      { Invoke-RepoAudit }
     'AgentSessions'  { Invoke-AgentSessionsMode }
