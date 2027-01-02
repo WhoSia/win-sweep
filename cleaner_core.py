@@ -1358,6 +1358,64 @@ def detect_orphan_engines(processes: list[dict]) -> list[dict]:
     return out
 
 
+def analyze_memcheck(snapshot: dict, *, top_n: int = DEFAULT_MEMCHECK_TOP,
+                     warn_used_percent: float = 70.0, crit_used_percent: float = 85.0,
+                     warn_free_gib: float = 8.0, crit_free_gib: float = 4.0) -> dict:
+    """v0.7 read-only RAM pressure report: physical RAM (GB / %), Commit/Pagefile %,
+    top-N processes with a command-line summary, duplicate workers and orphan engines."""
+    total_mb = _proc_float(snapshot, "total_mb")
+    free_mb = _proc_float(snapshot, "free_mb")
+    used_mb = snapshot.get("used_mb")
+    used_mb = (total_mb - free_mb) if used_mb is None else float(used_mb or 0.0)
+    used_pct = snapshot.get("used_percent")
+    if used_pct is None:
+        used_pct = (used_mb / total_mb * 100.0) if total_mb > 0 else 0.0
+    used_pct = round(float(used_pct), 1)
+    commit_mb = snapshot.get("commit_mb")
+    commit_limit_mb = snapshot.get("commit_limit_mb")
+    commit_pct = None
+    if commit_mb is not None and commit_limit_mb:
+        commit_pct = round(float(commit_mb) / float(commit_limit_mb) * 100.0, 1)
+    free_gib = free_mb / 1024.0
+    if used_pct >= crit_used_percent or free_gib < crit_free_gib:
+        pressure = "CRITICAL"
+    elif used_pct >= warn_used_percent or free_gib < warn_free_gib:
+        pressure = "WARN"
+    else:
+        pressure = "OK"
+
+    raw: list[dict] = []
+    for p in snapshot.get("processes") or []:
+        cmd = str(p.get("command_line") or p.get("cmdline") or "")
+        raw.append({
+            "name": str(p.get("name", "") or ""), "pid": _proc_int(p, "pid"),
+            "ppid": _proc_int(p, "ppid"),
+            "working_set_mb": round(_proc_float(p, "working_set_mb"), 1),
+            "private_mb": round(_proc_float(p, "private_mb"), 1),
+            "command_line": cmd, "start": str(p.get("start", "") or ""),
+        })
+    dup = detect_duplicate_workers(raw)
+    orphan = detect_orphan_engines(raw)
+    ordered = sorted(raw, key=lambda r: (-r["working_set_mb"], r["pid"]))
+    top = [{"name": r["name"], "pid": r["pid"], "working_set_mb": r["working_set_mb"],
+            "private_mb": r["private_mb"],
+            "command_line_summary": summarize_command_line(r["command_line"])}
+           for r in ordered[:max(0, int(top_n))]]
+    return {
+        "mode": "MemCheck", "read_only": True, "report_only": True,
+        "timestamp": str(snapshot.get("timestamp", "") or ""), "status": pressure,
+        "ram": {"total_gb": round(total_mb / 1024.0, 2), "used_gb": round(used_mb / 1024.0, 2),
+                "free_gb": round(free_mb / 1024.0, 2), "used_percent": used_pct,
+                "total_mb": round(total_mb, 1), "used_mb": round(used_mb, 1),
+                "free_mb": round(free_mb, 1)},
+        "commit": {"used_mb": commit_mb, "limit_mb": commit_limit_mb, "percent": commit_pct},
+        "top_processes": top,
+        "duplicate_workers": dup, "orphan_engines": orphan,
+        "alerts": [d["alert"] for d in dup] + [o["alert"] for o in orphan],
+        "note": MEMCHECK_NOTE,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 8b. v0.2 monitors (StorageMonitor v2.1 · MemoryMonitor v1.2 · ArchiveVerify · TempDryRun)
 # ---------------------------------------------------------------------------
