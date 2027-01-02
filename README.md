@@ -325,9 +325,9 @@ Clean up the paths, caches and intermediate output you created before you leave.
 ## Repository layout
 
 ```text
-win-sweep.ps1                    Windows tool: Status / Memory / Watch / Scan / Clean / GenCommands + v0.2 StorageMonitor / MemoryTrend / Orphans / ArchiveVerify / TempDryRun + v0.3 AgentSessions + v0.4 TempClean / Hygiene / RepoAudit + v0.5 WorkSweep + v0.6 VenvAudit (UTF-8 BOM + CRLF)
+win-sweep.ps1                    Windows tool: Status / Memory / Watch / Scan / Clean / GenCommands + v0.2 StorageMonitor / MemoryTrend / Orphans / ArchiveVerify / TempDryRun + v0.3 AgentSessions + v0.4 TempClean / Hygiene / RepoAudit + v0.5 WorkSweep + v0.6 VenvAudit + v0.7 MemCheck (UTF-8 BOM + CRLF)
 cleaner_core.py                  Python reference core + CLI (same rules as the script, testable anywhere)
-test_cleaner_core.py             unittest suite (179 tests; real temp files and real git repositories)
+test_cleaner_core.py             unittest suite (193 tests; real temp files and real git repositories)
 benchmark_cleaner.py             synthetic "messy laptop" benchmark (builds, measures, removes its temp tree)
 scripts/ci-windows.ps1           Windows CI driver (PowerShell 5.1 child processes + Python unittest)
 scripts/hidden-run.vbs           windowless launcher for the opt-in scheduled tasks
@@ -342,10 +342,10 @@ LICENSE                          MIT
 
 | Check | Result |
 |---|---|
-| `python3 -B -m unittest -v test_cleaner_core.py` | **179 / 179 passing** (v0.1–v0.6; 9 TempClean + 6 TempClean v0.5 in-use + 8 Hygiene + 4 RepoAudit + 12 WorkSweep + 3 VenvAudit + 4 SyncFolderWarning, plus apply-time IN_USE re-probe and data-dir hardening tests) |
+| `python3 -B -m unittest -v test_cleaner_core.py` | **193 / 193 passing** (v0.1–v0.7; 9 TempClean + 6 TempClean v0.5 in-use + 8 Hygiene + 4 RepoAudit + 12 WorkSweep + 3 VenvAudit + 4 SyncFolderWarning + 3 MemCheck + 2 MemCheck report/CLI + 3 StaleLock + 3 WorkSweepV07, plus apply-time IN_USE re-probe, Q454 root-itself/sibling-prefix and data-dir hardening tests) |
 | `python3 -B benchmark_cleaner.py` | 18,152 files · 1,014 folders · 100.1 MB → ~0.08 s scan, 92.8 MB reclaimable, temp tree removed |
 | `win-sweep.ps1` on Windows 11 / Windows PowerShell 5.1 (2026-12-30, first run) | `Scan` OK (`98.2 GB · 399 files · 0.16s`); `Status`/`Memory` `ArgumentException` root cause PowerShell#27558 → fixed; `Clean` heading + empty-result summary added |
-| `.github/workflows/windows-ci.yml` (windows-latest, PowerShell 5.1 + Python) | runs `scripts/ci-windows.ps1`: parse check, Status, Memory, Memory -Json, Scan ×2, Clean dry-run, GenCommands, Clean empty-result, Watch, StorageMonitor ×2, TempDryRun, MemoryTrend ×2, Orphans, hidden-run.vbs, InstallTask -WhatIf, ArchiveVerify PASS + tampered FAIL, AgentSessions ×8, TempClean ×6 (guards, 1h floor, Recycle Bin apply, audit jsonl), TempClean v0.5 ×5 (locked file, locked folder, IncludeSystemTemp non-admin, hard whitelist, -Elevate), WorkSweep ×4 (dry-run protections, guards, Recycle Bin apply), Elevate Q179 ×6 (arg builder unit, roots label + [SYS] helpers, non-admin simulation, relaunch round-trip ×2, IncludeSystemTemp admin header), Hygiene ×5 (.bak apply, opt-in script text only), RepoAudit ×3 (protected/SIMILAR_NAME/SAME_REMOTE), VenvAudit ×3 (fixture, -Json read-only, text), sync-folder ×2 (WorkSweep report-only warnings, Status note), Python unittest, py_compile — 70/70 PASS |
+| `.github/workflows/windows-ci.yml` (windows-latest, PowerShell 5.1 + Python) | runs `scripts/ci-windows.ps1`: parse check, Status, Memory, Memory -Json, Scan ×2, Clean dry-run, GenCommands, Clean empty-result, Watch, StorageMonitor ×2, TempDryRun, MemoryTrend ×2, Orphans, hidden-run.vbs, InstallTask -WhatIf, ArchiveVerify PASS + tampered FAIL, AgentSessions ×8, TempClean ×6 (guards, 1h floor, Recycle Bin apply, audit jsonl), TempClean v0.5 ×5 (locked file, locked folder, IncludeSystemTemp non-admin, hard whitelist, -Elevate), WorkSweep ×4 (dry-run protections, guards, Recycle Bin apply), Elevate Q179 ×6 (arg builder unit, roots label + [SYS] helpers, non-admin simulation, relaunch round-trip ×2, IncludeSystemTemp admin header), Hygiene ×5 (.bak apply, opt-in script text only), RepoAudit ×3 (protected/SIMILAR_NAME/SAME_REMOTE), VenvAudit ×3 (fixture, -Json read-only, text), sync-folder ×2 (WorkSweep report-only warnings, Status note), MemCheck ×2 (text/JSON/Status, worker matcher), WorkSweep v0.7 ×3 (fixture, dry-run ORPHAN_TMP/stale/git locks, apply), Python unittest, py_compile — 75/75 PASS |
 
 ## License
 
