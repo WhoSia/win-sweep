@@ -3234,6 +3234,8 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
         if members:
             targets.append({"target": tname, "count": len(members),
                             "bytes": sum(int(c["bytes"]) for c in members)})
+    stale_locks.sort(key=lambda r: r["path"].lower())
+    git_diagnostics = detect_git_lock_diagnostics(root)
     return {
         "mode": "WorkSweep",
         "work_root": root,
@@ -3252,6 +3254,10 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
         "in_use_count": sum(1 for i in items if i["class"] == IN_USE_SKIPPED),
         "git_protected": git_protected,
         "empty_date_folders": empty_date_folders,
+        "stale_locks": stale_locks,
+        "stale_lock_count": len(stale_locks),
+        "git_diagnostics": git_diagnostics,
+        "git_diagnostic_count": len(git_diagnostics),
         "sync_audit": bool(sync_audit),
         "sync_root": sync_root,
         "sync_marker": sync_marker,
