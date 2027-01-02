@@ -334,6 +334,42 @@ Invoke-Stage -Name 'Orphans' -Body {
     Assert-Contains $t2 'report only'
 }
 
+Invoke-Stage -Name 'MemCheck (read-only text + JSON) + Status MemCheck block' -Body {
+    $t = Invoke-WinSweep -Arguments @('-Mode', 'MemCheck')
+    Assert-Contains $t 'win-sweep MemCheck ['
+    Assert-Contains $t 'RAM: used '
+    Assert-Contains $t 'Commit/Pagefile:'
+    Assert-Contains $t 'Top 12 memory processes'
+    Assert-Contains $t 'Report only - win-sweep never kills processes'
+    $j = Invoke-WinSweep -Arguments @('-Mode', 'MemCheck', '-Json')
+    $obj = $j | ConvertFrom-Json
+    if ([string]$obj.mode -ne 'MemCheck' -or $obj.read_only -ne $true -or $obj.report_only -ne $true) { throw 'MemCheck mode flags wrong' }
+    if ([double]$obj.ram.total_gb -le 0 -or [double]$obj.ram.used_gb -lt 0) { throw 'MemCheck ram fields wrong' }
+    $top = @($obj.top_processes)
+    if ($top.Count -lt 1 -or $top.Count -gt 12) { throw ("MemCheck top_processes count wrong: " + $top.Count) }
+    if ($null -eq $top[0].command_line_summary) { throw 'MemCheck top process missing command_line_summary' }
+    foreach ($field in @('duplicate_workers', 'orphan_engines', 'alerts', 'commit')) {
+        if (@($obj.PSObject.Properties.Name) -notcontains $field) { throw ('MemCheck JSON missing ' + $field) }
+    }
+    $t3 = Invoke-WinSweep -Arguments @('-Mode', 'Status', '-SnapshotDir', $snapDir, '-AuditDir', $auditDir)
+    Assert-Contains $t3 'Top 12 memory processes'
+    Assert-Contains $t3 'Stop-Process -Id <PID>'
+    Write-Host ("memcheck status={0} top={1} dup={2} orphan={3}" -f $obj.status, $top.Count, @($obj.duplicate_workers).Count, @($obj.orphan_engines).Count)
+}
+
+Invoke-Stage -Name 'MemCheck helper matcher (worker script boundaries, cmdline summary)' -Body {
+    $blocks = Get-WinSweepFunctionScriptBlocks -Names @('Get-WorkerScriptName', 'Get-CommandLineSummary')
+    . $blocks[0]
+    . $blocks[1]
+    $script:WorkerScriptNames = @('auto_frontier.py', 'run_stockfish_todo.py')
+    if ((Get-WorkerScriptName -CommandLine 'python C:\w\auto_frontier.py --wave 7') -ne 'auto_frontier.py') { throw 'worker matcher missed path form' }
+    if ((Get-WorkerScriptName -CommandLine 'python run_stockfish_todo.py') -ne 'run_stockfish_todo.py') { throw 'worker matcher missed bare form' }
+    if ((Get-WorkerScriptName -CommandLine 'python my_auto_frontier.py') -ne '') { throw 'worker matcher matched sub-name' }
+    if ((Get-WorkerScriptName -CommandLine 'python auto_frontier.py.bak') -ne '') { throw 'worker matcher matched .bak suffix' }
+    $sum = Get-CommandLineSummary -CommandLine ('python ' + ('x' * 200)) -MaxLen 120
+    if ($sum.Length -ne 123 -or (-not $sum.EndsWith('...'))) { throw ('cmdline summary truncation wrong: ' + $sum.Length) }
+}
+
 Invoke-Stage -Name 'hidden-run.vbs launch (Orphans, hidden, exit code)' -Body {
     $cscript = Join-Path $env:SystemRoot 'System32\cscript.exe'
     $vbs = Join-Path $RepoDir 'scripts\hidden-run.vbs'
