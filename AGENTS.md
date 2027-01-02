@@ -5,7 +5,7 @@ Operating rules for every agent (Claude, Codex, GPT, Gemini, local models, human
 ## What this repository is
 
 - `win-sweep.ps1` — single-file Windows tool, Windows PowerShell 5.1+ / PowerShell 7+, zero external modules.
-  Modes: `Status`, `Memory`, `Scan`, `Clean`, `Watch`, `GenCommands`, v0.2 `StorageMonitor`, `MemoryTrend`, `Orphans`, `ArchiveVerify`, `TempDryRun`, v0.3 `AgentSessions` (alias `ClaudeProjects`), v0.4 `TempClean`, `Hygiene`, `RepoAudit`, v0.5 `WorkSweep`, and v0.6 `VenvAudit` (plus the `-Elevate` / `-IncludeSystemTemp` opt-ins for TempClean/TempDryRun).
+  Modes: `Status`, `Memory`, `Scan`, `Clean`, `Watch`, `GenCommands`, v0.2 `StorageMonitor`, `MemoryTrend`, `Orphans`, `ArchiveVerify`, `TempDryRun`, v0.3 `AgentSessions` (alias `ClaudeProjects`), v0.4 `TempClean`, `Hygiene`, `RepoAudit`, v0.5 `WorkSweep`, v0.6 `VenvAudit`, and v0.7 `MemCheck` (plus the `-Elevate` / `-IncludeSystemTemp` opt-ins for TempClean/TempDryRun).
 - `cleaner_core.py` — Python 3.10+ standard-library reference core with the same classification and safety rules; `test_cleaner_core.py` is its unittest suite.
 - `scripts/ci-windows.ps1` — Windows CI driver (runs every mode in a fresh `powershell.exe` 5.1 child on `windows-latest` + Python unittest).
 - `scripts/hidden-run.vbs` — windowless launcher used only by the opt-in `-InstallTask` scheduled tasks.
@@ -36,7 +36,7 @@ Read ONLY the rule slice that matches the task through `HARNESS_INDEX.json` (`ro
 - **DiagOutputDir bypass sentinels**: an extension-less 0-byte file (for example `DiagOutputDir`, `RdClientAutoTrace`) is NEVER_TOUCH, and so is any folder that contains one. Keep `win-sweep.ps1` (`Test-DiagBypassFile` + `DIAG_BYPASS_SENTINEL`) and `cleaner_core.py` (`is_diag_bypass_file`) in parity.
 - **Rule parity**: `win-sweep.ps1` and `cleaner_core.py` carry the same rules. Change both and their tests in the same commit series.
 - **Ponytail**: standard library only, no new external dependencies; reuse before adding; delete what you no longer use.
-- **Test counts**: `python -B -m unittest -v test_cleaner_core.py` (179 tests at v0.6) never goes down; new guards need a test.
+- **Test counts**: `python -B -m unittest -v test_cleaner_core.py` (193 tests at v0.7) never goes down; new guards need a test.
 
 ## Verification commands
 
