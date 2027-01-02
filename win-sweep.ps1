@@ -31,6 +31,7 @@
     TempDryRun      : v0.2 safe Temp cleanup dry-run (classify only; DiagOutputDir bypass files protected)
     WorkSweep       : v0.5 agent/project work folder sweep (work\packages, render cache, test .exe; outputs/ never touched)
     VenvAudit       : v0.6 read-only .venv inventory (MB, Python version, key packages, duplicate-package warnings)
+    MemCheck        : v0.7 read-only RAM pressure (RAM/Commit GB %, top 12 with cmdline) + duplicate worker / orphan engine report (never kills)
     AgentSessions   : v0.3 Claude (.claude\projects) + Codex (.codex) session cleanup - DRY-RUN default; -Apply to delete
     ClaudeProjects  : v0.3 alias for -Mode AgentSessions -Providers claude
 
@@ -159,7 +160,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'TempClean', 'Hygiene', 'RepoAudit', 'AgentSessions', 'ClaudeProjects', 'WorkSweep', 'VenvAudit')]
+    [ValidateSet('Status', 'Memory', 'Scan', 'Clean', 'Watch', 'GenCommands', 'StorageMonitor', 'MemoryTrend', 'Orphans', 'ArchiveVerify', 'TempDryRun', 'TempClean', 'Hygiene', 'RepoAudit', 'AgentSessions', 'ClaudeProjects', 'WorkSweep', 'VenvAudit', 'MemCheck')]
     [string]$Mode = 'Status',
 
     [string[]]$Roots = @($env:USERPROFILE),
