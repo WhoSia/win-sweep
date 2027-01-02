@@ -1237,6 +1237,53 @@ def render_memory_report(analysis: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 8a2. v0.7 MemCheck: RAM pressure + duplicate worker / orphan engine (READ-ONLY)
+# ---------------------------------------------------------------------------
+
+DEFAULT_MEMCHECK_TOP = 12
+COMMAND_LINE_SUMMARY_MAX = 120
+WORKER_SCRIPT_NAMES = ("auto_frontier.py", "run_stockfish_todo.py")
+MEMCHECK_NOTE = ("Report only - win-sweep never kills processes. "
+                 "Choose a PID yourself: Stop-Process -Id <PID>")
+
+
+def summarize_command_line(command_line: str, *,
+                           max_len: int = COMMAND_LINE_SUMMARY_MAX) -> str:
+    """One-line, bounded command line for the MemCheck top-process table."""
+    text = " ".join(str(command_line or "").split())
+    if len(text) > max_len:
+        text = text[:max_len] + "..."
+    return text
+
+
+def worker_script_name(command_line: str) -> str:
+    """Return the known worker script basename found in a command line, else ''.
+
+    Matches path/quote boundaries (C:\\x\\auto_frontier.py, "auto_frontier.py")
+    and rejects longer names such as my_auto_frontier.py or auto_frontier.py.bak.
+    """
+    text = str(command_line or "").lower()
+    if not text:
+        return ""
+    for name in WORKER_SCRIPT_NAMES:
+        needle = name.lower()
+        start = 0
+        while True:
+            idx = text.find(needle, start)
+            if idx < 0:
+                break
+            end = idx + len(needle)
+            before = text[idx - 1] if idx > 0 else ""
+            after = text[end] if end < len(text) else ""
+            before_ok = (not before) or (not (before.isalnum() or before in "_-"))
+            after_ok = (not after) or (not (after.isalnum() or after in "_-."))
+            if before_ok and after_ok:
+                return name
+            start = idx + 1
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # 8b. v0.2 monitors (StorageMonitor v2.1 · MemoryMonitor v1.2 · ArchiveVerify · TempDryRun)
 # ---------------------------------------------------------------------------
 # All of these are READ-ONLY diagnostics. None of them deletes, moves, kills or
