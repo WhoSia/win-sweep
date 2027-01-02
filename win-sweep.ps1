@@ -3477,6 +3477,10 @@ $script:SyncRiskAdvice = @{
 }
 $script:SyncWarnSeverityBytes = 104857600
 $script:SyncWarnLimit = 25
+# v0.7 WorkSweep: orphan *.tmp candidates + report-only stale locks and .git lock diagnostics
+$script:WorkOrphanTmpExt = '.tmp'
+$script:GitLockAdvice = 'git -c gc.auto=0 pull'
+$script:GitDiagLimit = 25
 
 function Get-WorkPathSegmentsLower {
     param([string]$Path)
@@ -3674,6 +3678,50 @@ function Get-WorkSyncWarnings {
     $sorted = @($out.ToArray() | Sort-Object @{ Expression = { [long]$_.bytes }; Descending = $true }, @{ Expression = { [string]$_.path }; Ascending = $true })
     if ($sorted.Count -gt $script:SyncWarnLimit) { $sorted = @($sorted[0..($script:SyncWarnLimit - 1)]) }
     return $sorted
+}
+
+function Get-LockFilePid {
+    # PID recorded in a lock file (content {"pid": N} / pid=N / bare N, or name.N.lock); 0 when none.
+    param([string]$Path)
+    $text = ''
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $buf = New-Object byte[] 512
+            $n = $fs.Read($buf, 0, 512)
+            if ($n -gt 0) { $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $n).Trim() }
+        } finally { $fs.Dispose() }
+    } catch { $text = '' }
+    if (-not [string]::IsNullOrEmpty($text)) {
+        $m = [regex]::Match($text, '(?i)"?pid"?\s*[:=]\s*(\d+)')
+        if ($m.Success) { $parsed = 0; if ([int]::TryParse($m.Groups[1].Value, [ref]$parsed)) { return $parsed } }
+        if ($text -match '^\d{1,10}$') { $parsed2 = 0; if ([int]::TryParse($text, [ref]$parsed2)) { return $parsed2 } }
+    }
+    $m2 = [regex]::Match([System.IO.Path]::GetFileName($Path), '\.(\d{1,7})\.(?:lock|lck|pid)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($m2.Success) { $parsed3 = 0; if ([int]::TryParse($m2.Groups[1].Value, [ref]$parsed3)) { return $parsed3 } }
+    return 0
+}
+
+function Get-StaleLockInfo {
+    # REPORT ONLY: stale when the recorded PID is dead (AlivePids supplied) or its mtime is older
+    # than FreshMinutes (no PID / no live check). Same rules as cleaner_core.classify_stale_lock.
+    param([string]$Path, $AlivePids, [DateTime]$NowUtc, [double]$FreshMinutes = 60.0)
+    $ageMin = 0.0
+    try { $ageMin = [math]::Max(0.0, ($NowUtc - [System.IO.File]::GetLastWriteTimeUtc($Path)).TotalMinutes) } catch { return $null }
+    $lockPid = Get-LockFilePid -Path $Path
+    $reason = ''
+    if ($lockPid -gt 0 -and $null -ne $AlivePids) {
+        if (-not $AlivePids.ContainsKey($lockPid)) { $reason = 'DEAD_PID' } else { return $null }
+    } elseif ($ageMin -gt $FreshMinutes) {
+        $reason = 'STALE_AGE'
+    } else {
+        return $null
+    }
+    return [pscustomobject]@{
+        path = $Path; name = [System.IO.Path]::GetFileName($Path); pid = $lockPid
+        age_minutes = [math]::Round($ageMin, 1); reason = $reason; action = 'report_only'; delete_candidate = $false
+        advice = 'confirm no process owns this lock, then remove it yourself (win-sweep never deletes locks)'
+    }
 }
 
 function Invoke-WorkSweep {
