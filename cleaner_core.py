@@ -3354,6 +3354,12 @@ def render_work_sweep_report(result: dict) -> str:
         lines.append(f"  [REPORT_ONLY: PROTECTED_GIT_REPO] {gp} - work folder under a .git root is never touched")
     for ed in result.get("empty_date_folders", []):
         lines.append(f"  [REPORT_ONLY: EMPTY_DATE_DIR] {ed} - empty date folder (nothing deleted)")
+    for sl in result.get("stale_locks", []):
+        lines.append(f"  [REPORT_ONLY: STALE_LOCK] {sl['name']} · pid {sl.get('pid') or '?'} · "
+                     f"{sl['reason']} · age {sl['age_minutes']:.0f}m - {sl['advice']}")
+    for gd in result.get("git_diagnostics", []):
+        lines.append(f"  [REPORT_ONLY: GIT_LOCK] {gd['kind']} · {gd['path']} - {gd['detail']} · "
+                     f"safe: {gd['advice']}")
     if result.get("sync_root"):
         lines.append(f"  [SYNC_FOLDER] {result['sync_root']} ({result.get('sync_marker', '')}) is cloud-synced - "
                      f"{result.get('sync_warning_count', 0)} build cache dir(s) "
