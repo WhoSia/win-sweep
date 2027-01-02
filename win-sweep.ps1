@@ -3724,6 +3724,75 @@ function Get-StaleLockInfo {
     }
 }
 
+function Get-GitDirLockRows {
+    param([string]$GitDir)
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $add = {
+        param([string]$Kind, [string]$Path, [string]$Detail)
+        $rows.Add([pscustomobject]@{
+            kind = $Kind; path = $Path; git_dir = $GitDir; detail = $Detail
+            action = 'report_only'; delete_candidate = $false; advice = $script:GitLockAdvice
+        })
+    }
+    $gcLog = Join-Path $GitDir 'gc.log'
+    if (Test-Path -LiteralPath $gcLog -PathType Leaf) { & $add 'GC_LOG' $gcLog 'git auto-gc failed earlier (gc.log present)' }
+    $gcPid = Join-Path $GitDir 'gc.pid'
+    if (Test-Path -LiteralPath $gcPid -PathType Leaf) {
+        $gpid = Get-LockFilePid -Path $gcPid
+        $detail = 'gc.pid present'
+        if ($gpid -gt 0) { $detail = ('gc.pid present (pid {0})' -f $gpid) }
+        & $add 'GC_PID' $gcPid $detail
+    }
+    $idx = Join-Path $GitDir 'index.lock'
+    if (Test-Path -LiteralPath $idx -PathType Leaf) {
+        $ipid = Get-LockFilePid -Path $idx
+        $detail = 'index.lock present'
+        if ($ipid -gt 0) { $detail = ('index.lock present (pid {0})' -f $ipid) }
+        & $add 'INDEX_LOCK' $idx $detail
+    }
+    $pack = Join-Path $GitDir 'objects\pack'
+    if (Test-Path -LiteralPath $pack -PathType Container) {
+        $files = @()
+        try { $files = @([System.IO.Directory]::GetFiles($pack)) } catch { $files = @() }
+        foreach ($f in ($files | Sort-Object)) {
+            if ([System.IO.Path]::GetFileName([string]$f).ToLowerInvariant().StartsWith('tmp_')) {
+                & $add 'TMP_PACK' ([string]$f) 'leftover temp pack from an interrupted git gc/pull'
+            }
+        }
+    }
+    return $rows.ToArray()
+}
+
+function Get-GitLockDiagnostics {
+    # READ-ONLY walk for .git dirs under Root: gc.log / gc.pid / index.lock / objects/pack/tmp_*.
+    # Every row is report-only and carries the safe command `git -c gc.auto=0 pull`.
+    param([string]$Root)
+    $out = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($Root) -or (-not (Test-Path -LiteralPath $Root -PathType Container))) { return $out.ToArray() }
+    $prune = @('.git', 'node_modules', 'target', '.venv', 'venv', '__pycache__', 'outputs', 'output')
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($Root)
+    while ($stack.Count -gt 0 -and $out.Count -lt $script:GitDiagLimit) {
+        $cur = $stack.Pop()
+        $entries = @()
+        try { $entries = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) } catch { continue }
+        foreach ($e in $entries) {
+            if (Test-IsReparse -Entry $e) { continue }
+            if (-not ($e -is [System.IO.DirectoryInfo])) { continue }
+            $nl = $e.Name.ToLowerInvariant()
+            if ($nl -eq '.git') {
+                foreach ($row in @(Get-GitDirLockRows -GitDir $e.FullName)) {
+                    if ($out.Count -lt $script:GitDiagLimit) { $out.Add($row) }
+                }
+                continue
+            }
+            if ($prune -contains $nl) { continue }
+            $stack.Push($e.FullName)
+        }
+    }
+    return $out.ToArray()
+}
+
 function Invoke-WorkSweep {
     # WH11: one locked file must never abort the sweep - keep ErrorActionPreference Continue
     # in this function, catch per item, and check $LASTEXITCODE for native calls.
