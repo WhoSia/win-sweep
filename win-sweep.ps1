@@ -843,6 +843,35 @@ function Write-MemoryReport {
     Write-Output ($lines -join "`n")
 }
 
+# --- v0.7 MemCheck (READ-ONLY: RAM pressure, duplicate workers, orphan engines) ---
+
+$script:MemCheckTopN = 12
+$script:MemCheckCmdMax = 120
+$script:WorkerScriptNames = @('auto_frontier.py', 'run_stockfish_todo.py')
+$script:MemCheckNote = 'Report only - win-sweep never kills processes. Choose a PID yourself: Stop-Process -Id <PID>'
+
+function Get-CommandLineSummary {
+    param([string]$CommandLine, [int]$MaxLen = 120)
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return '' }
+    $one = ($CommandLine -replace '\s+', ' ').Trim()
+    if ($one.Length -gt $MaxLen) { $one = $one.Substring(0, $MaxLen) + '...' }
+    return $one
+}
+
+function Get-WorkerScriptName {
+    # Canonical worker script basename found in a command line, else ''. Same
+    # boundary rules as cleaner_core.worker_script_name.
+    param([string]$CommandLine)
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return '' }
+    $m = [regex]::Match($CommandLine, '(?i)(?:^|[^\w-])(auto_frontier\.py|run_stockfish_todo\.py)(?=$|[^\w.-])')
+    if (-not $m.Success) { return '' }
+    $hit = $m.Groups[1].Value.ToLowerInvariant()
+    foreach ($w in $script:WorkerScriptNames) {
+        if (([string]$w).ToLowerInvariant() -eq $hit) { return [string]$w }
+    }
+    return ''
+}
+
 # ---------------------------------------------------------------------------
 # 4. Single-pass storage scanner + classification
 # ---------------------------------------------------------------------------
