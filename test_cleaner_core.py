@@ -3206,5 +3206,58 @@ class StaleLockDiagnosticsTests(TempCase):
         self.assertEqual(cc.detect_git_lock_diagnostics(os.path.join(self.tmp, "missing")), [])
 
 
+class WorkSweepV07Tests(TempCase):
+    """v0.7 WorkSweep: orphan *.tmp candidates (recyclable), stale locks/git lock report only."""
+
+    def _fixture(self) -> str:
+        root = os.path.join(self.tmp, "Codex")
+        w = os.path.join(root, "2027-01-02", "poly", "work")
+        write_bytes(os.path.join(w, "best.engine.json.tmp"), b"t" * 120)
+        write_bytes(os.path.join(w, "net.bin.tmp"), b"t" * 80)
+        write_bytes(os.path.join(w, "source.pdf.tmp"), b"t" * 50)
+        write_bytes(os.path.join(w, "fresh.tmp"), b"t" * 10)
+        write_bytes(os.path.join(w, "notes.txt"), b"n")
+        age_tree(root, 240)
+        _set_mtime(os.path.join(w, "fresh.tmp"), time.time())
+        return root
+
+    def test_orphan_tmp_candidates_and_source_guard(self):
+        root = self._fixture()
+        plan = cc.plan_work_sweep(root)
+        by = {i["name"]: i for i in plan["items"]}
+        self.assertEqual(by["best.engine.json.tmp"]["target"], "ORPHAN_TMP")
+        self.assertEqual(by["best.engine.json.tmp"]["class"], "CANDIDATE")
+        self.assertEqual(by["net.bin.tmp"]["target"], "ORPHAN_TMP")
+        self.assertEqual(by["source.pdf.tmp"]["class"], "PROTECTED_SOURCE")
+        self.assertEqual(by["fresh.tmp"]["class"], "RECENT")
+        self.assertNotIn("notes.txt", by)
+        self.assertEqual(sorted(c["name"] for c in plan["candidates"]),
+                         ["best.engine.json.tmp", "net.bin.tmp"])
+        self.assertEqual(plan["targets"][-1]["target"], "ORPHAN_TMP")
+        self.assertEqual(plan["candidate_count"], 2)
+
+    def test_orphan_tmp_apply_recycles_and_q454_root_guard_survives(self):
+        root = self._fixture()
+        plan = cc.plan_work_sweep(root)
+        bin_dir = os.path.join(self.tmp, "recycle-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+
+        def fake_recycle(p: str) -> None:
+            dest = os.path.join(bin_dir, os.path.basename(p) + "_" + str(len(os.listdir(bin_dir))))
+            shutil.move(p, dest)
+
+        tampered = json.loads(json.dumps(plan))
+        for c in tampered["candidates"]:
+            c["path"] = root
+        res2 = cc.execute_work_sweep(tampered, apply=True, recycle_fn=fake_recycle)
+        self.assertEqual([c["status"] for c in res2["candidates"]], ["refused", "refused"])
+        self.assertTrue(os.path.isdir(root))
+        self.assertEqual(res2["deleted_count"], 0)
+        res = cc.execute_work_sweep(plan, apply=True, recycle_fn=fake_recycle)
+        self.assertEqual(res["deleted_count"], 2)
+        self.assertEqual(len(os.listdir(bin_dir)), 2)
+        self.assertTrue(os.path.exists(os.path.join(root, "2027-01-02", "poly", "work", "source.pdf.tmp")))
+
+
 if __name__ == "__main__":
     unittest.main()
