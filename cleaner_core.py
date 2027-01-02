@@ -3024,14 +3024,19 @@ def _work_count_files(path: str) -> int:
 def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AGE_DAYS,
                     protect_source_pdf: bool = True, now: Optional[float] = None,
                     in_use_probe: Optional[Callable[[str, bool], str]] = None,
-                    sync_audit: bool = True) -> dict:
+                    sync_audit: bool = True,
+                    alive_pids: Optional[Iterable[int]] = None,
+                    lock_fresh_minutes: float = DEFAULT_LOCK_FRESH_MINUTES) -> dict:
     """Classify WorkSweep targets. Nothing is deleted here (dry-run plan).
 
     Targets under every `work` folder: `work\\packages` (folder), old test `*.exe`
-    (TEST_EXE) and old render cache files `.png/.jpg/.pdf/...` (RENDER_CACHE).
+    (TEST_EXE), old render cache files `.png/.jpg/.pdf/...` (RENDER_CACHE) and old
+    orphan `*.tmp` files (ORPHAN_TMP, e.g. *.engine.json.tmp, *.bin.tmp).
     Never touched: any `outputs`/`output` folder, any project under a `.git` root,
     source-like names when protect_source_pdf is ON, and anything that fails the
     v0.5 exclusive in-use probe (IN_USE_SKIPPED / PROTECTED_IN_USE).
+    v0.7 report-only: stale `*.lock`/`*.lck`/`*.pid` files (dead PID or old) and
+    `.git` lock diagnostics (gc.log / gc.pid / index.lock / tmp pack) - never deleted.
 
     When the root sits inside a cloud-synced folder (Documents, OneDrive, Dropbox,
     Google Drive, iCloud Drive) and sync_audit is ON, the synced folder is walked
@@ -3058,6 +3063,8 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
     items: list[dict] = []
     work_dirs: list[str] = []
     git_protected: list[str] = []
+    stale_locks: list[dict] = []
+    stale_lock_seen: set[str] = set()
 
     stack = [root]
     while stack:
@@ -3072,6 +3079,10 @@ def plan_work_sweep(work_root: str, *, min_age_days: float = DEFAULT_WORK_MIN_AG
                 if _is_reparse_or_link(e):
                     continue
                 if not e.is_dir(follow_symlinks=False):
+                    if is_lock_like(e.name.lower()):
+                        _record_stale_lock(stale_locks, stale_lock_seen, e.path,
+                                           alive_pids=alive_pids, now_ts=now_ts,
+                                           lock_fresh_minutes=lock_fresh_minutes)
                     continue
             except OSError:
                 continue
