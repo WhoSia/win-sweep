@@ -3159,5 +3159,52 @@ class MemCheckTests(unittest.TestCase):
         self.assertEqual(len(data["top_processes"]), 12)
 
 
+class StaleLockDiagnosticsTests(TempCase):
+    """v0.7 stale .lock / orphan .tmp / .git lock diagnostics (report only)."""
+
+    def test_parse_lock_pid_variants(self):
+        cases = [("a.lock", '{"pid": 4242}'), ("b.lock", "pid=777"), ("c.pid", "12345"),
+                 ("d.lock", "started_at 2027-01-02"), ("e.9999.lock", "")]
+        expected = [4242, 777, 12345, 0, 9999]
+        for (name, text), want in zip(cases, expected):
+            p = write_text(os.path.join(self.tmp, name), text)
+            self.assertEqual(cc.parse_lock_pid(p), want, name)
+
+    def test_classify_stale_lock_dead_alive_and_age(self):
+        now = time.time()
+        dead = write_text(os.path.join(self.tmp, ".auto_frontier.lock"), '{"pid": 4242}')
+        _set_mtime(dead, now)
+        row = cc.classify_stale_lock(dead, alive_pids={1, 2}, now=now)
+        self.assertEqual((row["reason"], row["pid"], row["action"], row["delete_candidate"]),
+                         ("DEAD_PID", 4242, "report_only", False))
+        self.assertIsNone(cc.classify_stale_lock(dead, alive_pids={1, 4242}, now=now))
+        old_alive = cc.classify_stale_lock(dead, alive_pids={1, 4242}, now=now + 7200)
+        self.assertIsNone(old_alive, "live owner keeps its lock even when old")
+        nopid = write_text(os.path.join(self.tmp, "plain.lock"), "busy")
+        _set_mtime(nopid, now)
+        self.assertIsNone(cc.classify_stale_lock(nopid, alive_pids={1}, now=now))
+        aged = cc.classify_stale_lock(nopid, alive_pids={1}, now=now + 7200)
+        self.assertEqual(aged["reason"], "STALE_AGE")
+        self.assertEqual(cc.classify_stale_lock(nopid, now=now + 7200)["reason"], "STALE_AGE")
+
+    def test_detect_git_lock_diagnostics(self):
+        root = os.path.join(self.tmp, "Codex")
+        g = os.path.join(root, "proj", ".git")
+        write_text(os.path.join(g, "gc.log"), "gc failed")
+        write_text(os.path.join(g, "gc.pid"), "4242")
+        write_text(os.path.join(g, "index.lock"), "")
+        write_text(os.path.join(g, "objects", "pack", "tmp_pack_abc"), "x")
+        clean = os.path.join(root, "ok", ".git")
+        write_text(os.path.join(clean, "HEAD"), "ref: refs/heads/main")
+        write_text(os.path.join(root, "proj", "node_modules", "x", ".git", "gc.log"), "ignored")
+        rows = cc.detect_git_lock_diagnostics(root)
+        self.assertEqual(sorted(r["kind"] for r in rows),
+                         ["GC_LOG", "GC_PID", "INDEX_LOCK", "TMP_PACK"])
+        for r in rows:
+            self.assertEqual((r["advice"], r["action"], r["delete_candidate"]),
+                             ("git -c gc.auto=0 pull", "report_only", False))
+        self.assertEqual(cc.detect_git_lock_diagnostics(os.path.join(self.tmp, "missing")), [])
+
+
 if __name__ == "__main__":
     unittest.main()
