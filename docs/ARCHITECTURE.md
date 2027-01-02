@@ -501,3 +501,29 @@ and py_compile.
   JSON counts, `-KeepDays 60`, `-Providers claude -ProjectFilter *alpha*`, `ClaudeProjects` alias, `-ArchiveTo`
   dry-run no zip, `-Apply -ArchiveTo` SHA-256 verify + deletion, `-Apply` without archive, locked-destination
   atomic-write `.tmp` cleanup, Status/Scan highlights, StorageMonitor Brave SW target.
+
+
+## 15. v0.7 addendum (2027-01-02) — MemCheck + orphan tmp / stale lock / .git lock diagnostics
+
+### 15.1 `-Mode MemCheck` (READ-ONLY; `cleaner_core.py memcheck`) and `Status`
+- Reads Win32_OperatingSystem + Win32_PerfRawData_PerfOS_Memory counters and Win32_Process (Name, ProcessId,
+  ParentProcessId, CreationDate, WorkingSetSize, PrivatePageCount, CommandLine). Never writes, moves or kills.
+- Output: physical RAM (used/free/total GB and %), Commit/Pagefile MB and %, top 12 processes by working set
+  (name, PID, WS MB, private MB, one-line command-line summary capped at 120 chars + `...`).
+- Report-only alerts: `[DUPLICATE_WORKER]` when two or more PIDs run the same worker script (`auto_frontier.py`,
+  `run_stockfish_todo.py`; command-line basename boundary match) and `[ORPHAN_ENGINE]` for a `stockfish*` process
+  whose parent PID is gone. Each alert prints one `Stop-Process -Id <PID>` hint; win-sweep itself never kills.
+- Python parity: `analyze_memcheck`, `render_memcheck_report`, `detect_duplicate_workers`,
+  `detect_orphan_engines`, `worker_script_name`, `summarize_command_line`. `Status` prints the same block and
+  `memcheck` JSON field.
+
+### 15.2 WorkSweep v0.7 rules (dry-run-first; Q454 containment invariants unchanged)
+- `ORPHAN_TMP`: old `*.tmp` files under `work` (e.g. `*.engine.json.tmp`, `*.bin.tmp`) become recyclable
+  candidates with the same age/age-floor/in-use probe/source-name/Recycle Bin path as other file targets.
+- `[REPORT_ONLY: STALE_LOCK]`: `*.lock` / `*.lck` / `*.pid` files whose recorded PID (`{"pid": N}`, `pid=N`,
+  bare N, or `name.N.lock`) is dead, or whose mtime is older than 60 min (when no PID is recorded). Report only:
+  never candidates, never deleted. Python parity: `classify_stale_lock`, `parse_lock_pid`.
+- `[REPORT_ONLY: GIT_LOCK]`: `.git` folders under the WorkRoot are walked read-only for `gc.log`, `gc.pid`,
+  `index.lock` and `objects/pack/tmp_*`; every finding carries the safe command `git -c gc.auto=0 pull`.
+  Python parity: `detect_git_lock_diagnostics`. `_is_strictly_within()` / `Test-TempPathWithin` root-itself and
+  sibling-prefix refusal stay in force for every apply-time guard.
