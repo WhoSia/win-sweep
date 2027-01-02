@@ -1283,6 +1283,52 @@ def worker_script_name(command_line: str) -> str:
     return ""
 
 
+def _proc_int(p: dict, key: str, default: int = 0) -> int:
+    try:
+        return int(p.get(key, default) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _proc_float(p: dict, key: str) -> float:
+    try:
+        return float(p.get(key, 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def detect_duplicate_workers(processes: list[dict]) -> list[dict]:
+    """Same worker script running under two or more PIDs ([DUPLICATE_WORKER]).
+    REPORT ONLY - win-sweep never kills a process."""
+    groups: dict[str, list[dict]] = {}
+    seen_pids: set[int] = set()
+    for p in processes:
+        pid = _proc_int(p, "pid")
+        if pid <= 0 or pid in seen_pids:
+            continue
+        cmd = p.get("command_line") or p.get("cmdline") or ""
+        script = worker_script_name(str(cmd))
+        if not script:
+            continue
+        seen_pids.add(pid)
+        groups.setdefault(script, []).append(p)
+    out: list[dict] = []
+    for script in WORKER_SCRIPT_NAMES:
+        members = groups.get(script, [])
+        if len(members) < 2:
+            continue
+        pids = sorted(_proc_int(m, "pid") for m in members)
+        ws = round(sum(_proc_float(m, "working_set_mb") for m in members), 1)
+        out.append({
+            "script": script, "count": len(pids), "pids": pids, "working_set_mb": ws,
+            "report_only": True,
+            "alert": (f"[DUPLICATE_WORKER] {script} x{len(pids)} PIDs "
+                      f"{', '.join(str(x) for x in pids)} - stop one yourself: "
+                      f"Stop-Process -Id {pids[0]}"),
+        })
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 8b. v0.2 monitors (StorageMonitor v2.1 · MemoryMonitor v1.2 · ArchiveVerify · TempDryRun)
 # ---------------------------------------------------------------------------
