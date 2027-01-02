@@ -872,6 +872,44 @@ function Get-WorkerScriptName {
     return ''
 }
 
+function Get-MemCheckSnapshot {
+    # READ-ONLY: physical RAM, commit/pagefile counters and every Win32_Process row
+    # (name, PID, PPID, WS MB, private MB, command line, start).
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+    $totalBytes = [double]$os.TotalVisibleMemorySize * 1KB
+    $freeBytes = [double]$os.FreePhysicalMemory * 1KB
+    $usedBytes = $totalBytes - $freeBytes
+    $usedPercent = 0.0
+    if ($totalBytes -gt 0) { $usedPercent = [math]::Round(($usedBytes / $totalBytes) * 100.0, 1) }
+    $commitMb = $null; $commitLimitMb = $null
+    try {
+        $perf = Get-CimInstance -ClassName Win32_PerfRawData_PerfOS_Memory -ErrorAction Stop
+        $commitMb = [math]::Round([double]$perf.CommittedBytes / 1MB, 1)
+        $commitLimitMb = [math]::Round([double]$perf.CommitLimit / 1MB, 1)
+    } catch { }
+    $procs = @(Get-CimInstance -ClassName Win32_Process -Property Name,ProcessId,ParentProcessId,CreationDate,WorkingSetSize,PrivatePageCount,CommandLine -ErrorAction Stop)
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in $procs) {
+        $ws = 0.0; $priv = 0.0; $start = ''; $cmd = ''
+        try { $ws = [double]$p.WorkingSetSize } catch { $ws = 0.0 }
+        try { $priv = [double]$p.PrivatePageCount } catch { $priv = 0.0 }
+        try { if ($null -ne $p.CreationDate) { $start = $p.CreationDate.ToUniversalTime().ToString('o') } } catch { $start = '' }
+        try { if ($null -ne $p.CommandLine) { $cmd = [string]$p.CommandLine } } catch { $cmd = '' }
+        $list.Add([pscustomobject]@{
+            name = [string]$p.Name; pid = [int]$p.ProcessId; ppid = [int]$p.ParentProcessId
+            working_set_mb = [math]::Round($ws / 1MB, 1); private_mb = [math]::Round($priv / 1MB, 1)
+            command_line = $cmd; start = $start
+        })
+    }
+    return [pscustomobject]@{
+        timestamp = (Get-Date).ToString('o')
+        total_mb = [math]::Round($totalBytes / 1MB, 1); free_mb = [math]::Round($freeBytes / 1MB, 1)
+        used_mb = [math]::Round($usedBytes / 1MB, 1); used_percent = $usedPercent
+        commit_mb = $commitMb; commit_limit_mb = $commitLimitMb
+        processes = $list.ToArray()
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 4. Single-pass storage scanner + classification
 # ---------------------------------------------------------------------------
