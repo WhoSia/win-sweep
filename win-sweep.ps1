@@ -3828,6 +3828,10 @@ function Invoke-WorkSweep {
 
     $workDirs = [System.Collections.Generic.List[string]]::new()
     $gitProtected = [System.Collections.Generic.List[string]]::new()
+    $alivePids = @{}
+    foreach ($ap in @(Get-Process -ErrorAction SilentlyContinue)) { $alivePids[[int]$ap.Id] = $true }
+    $staleLocks = [System.Collections.Generic.List[object]]::new()
+    $staleLockSeen = @{}
     $stack = [System.Collections.Generic.Stack[string]]::new()
     $stack.Push($rootFull)
     while ($stack.Count -gt 0) {
@@ -3836,7 +3840,16 @@ function Invoke-WorkSweep {
         try { $entries = @([System.IO.DirectoryInfo]::new($cur).GetFileSystemInfos()) } catch { continue }
         foreach ($e in $entries) {
             if (Test-IsReparse -Entry $e) { continue }
-            if (-not ($e -is [System.IO.DirectoryInfo])) { continue }
+            if (-not ($e -is [System.IO.DirectoryInfo])) {
+                if (Test-LockLike -NameLower $e.Name.ToLowerInvariant()) {
+                    $lkey = $e.FullName.ToLowerInvariant()
+                    if (-not $staleLockSeen.ContainsKey($lkey)) {
+                        $sinfo = Get-StaleLockInfo -Path $e.FullName -AlivePids $alivePids -NowUtc $nowUtc -FreshMinutes 60.0
+                        if ($null -ne $sinfo) { $staleLockSeen[$lkey] = $true; $staleLocks.Add($sinfo) }
+                    }
+                }
+                continue
+            }
             $nl = $e.Name.ToLowerInvariant()
             if ($nl -eq 'work') {
                 if (Test-WorkGitAncestor -StartDir $cur -Root $rootFull) { $gitProtected.Add($e.FullName) }
