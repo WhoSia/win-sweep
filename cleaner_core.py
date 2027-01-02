@@ -1416,6 +1416,27 @@ def analyze_memcheck(snapshot: dict, *, top_n: int = DEFAULT_MEMCHECK_TOP,
     }
 
 
+def render_memcheck_report(result: dict) -> str:
+    ram = result["ram"]
+    cm = result["commit"]
+    lines = [f"=== win-sweep MemCheck [{result['status']}] {result.get('timestamp') or '-'} ===",
+             f"RAM: used {ram['used_gb']:.2f} GB / {ram['total_gb']:.2f} GB "
+             f"({ram['used_percent']:.1f}%) · free {ram['free_gb']:.2f} GB"]
+    if cm.get("used_mb") is not None and cm.get("limit_mb") is not None:
+        pct = cm.get("percent")
+        pct_txt = f" ({float(pct):.1f}%)" if pct is not None else ""
+        lines.append(f"Commit/Pagefile: {float(cm['used_mb']):.0f} / "
+                     f"{float(cm['limit_mb']):.0f} MB{pct_txt}")
+    lines.append("Top 12 memory processes (WS MB / private MB / command line):")
+    for p in result["top_processes"]:
+        lines.append(f"  {p['name'][:22]:22} PID {p['pid']:<6} WS {p['working_set_mb']:8.0f} MB · "
+                     f"private {p['private_mb']:8.0f} MB · {p['command_line_summary'] or '-'}")
+    for a in result["alerts"]:
+        lines.append("  " + a)
+    lines.append("  " + result["note"])
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # 8b. v0.2 monitors (StorageMonitor v2.1 · MemoryMonitor v1.2 · ArchiveVerify · TempDryRun)
 # ---------------------------------------------------------------------------
