@@ -2819,6 +2819,71 @@ def classify_stale_lock(path: str, *, alive_pids: Optional[Iterable[int]] = None
             "advice": STALE_LOCK_ADVICE}
 
 
+def _git_dir_lock_rows(git_dir: str, limit: int) -> list[dict]:
+    rows: list[dict] = []
+
+    def add(kind: str, path: str, detail: str) -> None:
+        if len(rows) < limit:
+            rows.append({"kind": kind, "path": path, "git_dir": git_dir, "detail": detail,
+                         "action": "report_only", "delete_candidate": False,
+                         "advice": GIT_LOCK_ADVICE})
+
+    gc_log = os.path.join(git_dir, "gc.log")
+    if os.path.isfile(gc_log):
+        add("GC_LOG", gc_log, "git auto-gc failed earlier (gc.log present)")
+    gc_pid = os.path.join(git_dir, "gc.pid")
+    if os.path.isfile(gc_pid):
+        pid = parse_lock_pid(gc_pid)
+        add("GC_PID", gc_pid, f"gc.pid present (pid {pid})" if pid else "gc.pid present")
+    index_lock = os.path.join(git_dir, "index.lock")
+    if os.path.isfile(index_lock):
+        pid = parse_lock_pid(index_lock)
+        add("INDEX_LOCK", index_lock, f"index.lock present (pid {pid})" if pid else "index.lock present")
+    pack_dir = os.path.join(git_dir, "objects", "pack")
+    try:
+        names = sorted(os.listdir(pack_dir))
+    except OSError:
+        names = []
+    for name in names:
+        if name.lower().startswith("tmp_"):
+            add("TMP_PACK", os.path.join(pack_dir, name),
+                "leftover temp pack from an interrupted git gc/pull")
+    return rows
+
+
+def detect_git_lock_diagnostics(root: str, *, max_depth: int = 8,
+                                limit: int = GIT_DIAG_LIMIT) -> list[dict]:
+    """READ-ONLY .git lock diagnosis under root: gc.log / gc.pid / index.lock /
+    objects/pack/tmp_* (Windows git pull unlink failures come from auto-gc).
+    Every row is report-only and carries the safe command `git -c gc.auto=0 pull`."""
+    out: list[dict] = []
+    if not root or not os.path.isdir(root):
+        return out
+    stack: list[tuple[str, int]] = [(os.path.abspath(root), 0)]
+    while stack and len(out) < limit:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if _is_reparse_or_link(e) or not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            nl = e.name.lower()
+            if nl == ".git":
+                out.extend(_git_dir_lock_rows(e.path, limit - len(out)))
+                continue
+            if nl in _WORK_WALK_PRUNE or nl in _WORK_DATA_DIRS:
+                continue
+            if depth < max_depth:
+                stack.append((e.path, depth + 1))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 8b2. v0.5 WorkSweep (agent/project work folders: packages, render cache, test .exe)
 #      outputs/ and .git-repo source are NEVER touched; IN_USE_SKIPPED default ON.
