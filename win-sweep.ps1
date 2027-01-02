@@ -3913,8 +3913,17 @@ function Invoke-WorkSweep {
                     continue
                 }
                 $nl = $e.Name.ToLowerInvariant()
+                if (Test-LockLike -NameLower $nl) {
+                    $lkey = $e.FullName.ToLowerInvariant()
+                    if (-not $staleLockSeen.ContainsKey($lkey)) {
+                        $sinfo = Get-StaleLockInfo -Path $e.FullName -AlivePids $alivePids -NowUtc $nowUtc -FreshMinutes 60.0
+                        if ($null -ne $sinfo) { $staleLockSeen[$lkey] = $true; $staleLocks.Add($sinfo) }
+                    }
+                    continue
+                }
                 $target = ''
-                if ($nl.EndsWith('.exe')) { $target = 'TEST_EXE' }
+                if ($nl.EndsWith($script:WorkOrphanTmpExt)) { $target = 'ORPHAN_TMP' }
+                elseif ($nl.EndsWith('.exe')) { $target = 'TEST_EXE' }
                 elseif ($script:WorkRenderExts -contains [System.IO.Path]::GetExtension($nl)) { $target = 'RENDER_CACHE' }
                 else { continue }
                 $len = [long]0
@@ -3925,7 +3934,7 @@ function Invoke-WorkSweep {
                 $cls = 'CANDIDATE'
                 $reason = ''
                 $detail = ''
-                if ($target -eq 'RENDER_CACHE' -and $protectSrc -and (Test-WorkSourceName -Name $e.Name)) {
+                if (($target -eq 'RENDER_CACHE' -or $target -eq 'ORPHAN_TMP') -and $protectSrc -and (Test-WorkSourceName -Name $e.Name)) {
                     $cls = 'PROTECTED_SOURCE'
                     $reason = 'PROTECTED_SOURCE_PDF'
                 } else {
