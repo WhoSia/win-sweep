@@ -11,14 +11,14 @@ Operating rules for every agent (Claude, Codex, GPT, Gemini, local models, human
 - `scripts/hidden-run.vbs` — windowless launcher used only by the opt-in `-InstallTask` scheduled tasks.
 - `README.md` holds the current state only; `docs/ARCHITECTURE.md` holds guard order, classification matrix, snapshot schema and the verification matrix.
 
-## Shared harness pointers — `dispatch-hub @ 41414a5`
+## Shared harness pointers — `dispatch-hub @ 3723ddd`
 
-The cross-repository harness lives in `WhoSia/dispatch-hub` at commit `41414a5ab8c87d97cf040bdbf126f54c98ce9c99`.
+The cross-repository harness lives in `WhoSia/dispatch-hub` at commit `3723ddd8a2edf88f07a77cda168be15a8673e649`.
 Read ONLY the rule slice that matches the task through `HARNESS_INDEX.json` (`routes` → files); never dump whole packs into context.
 
-- Index: <https://github.com/WhoSia/dispatch-hub/blob/41414a5/rules/HARNESS_INDEX.json>
-- Start-of-task checklist: <https://github.com/WhoSia/dispatch-hub/blob/41414a5/rules/ANTI_SKIP_CHECKLIST_V1.md>
-- **Harness Pack v3** — `GIT_BRANCH_POLICY_V1.json`, `GITHUB_IDENTITY_WHOSIA_V1.json`, `WINDOWS_BAT_PS1_HYGIENE_V1.json`, `SCAN_OCR_AND_CURRICULUM_V1.json`, `CSAT_DIGITIZATION_PIPELINE_V1.json`, `CROSS_MODEL_REVIEW_VERIFY_V1.json`, `DRIVE_BACKUP_AND_ARCHIVE_SAFETY_V1.json`, `TASK_ENVELOPE_V1.json` — <https://github.com/WhoSia/dispatch-hub/tree/41414a5/rules>
+- Index: <https://github.com/WhoSia/dispatch-hub/blob/3723ddd/rules/HARNESS_INDEX.json>
+- Start-of-task checklist: <https://github.com/WhoSia/dispatch-hub/blob/3723ddd/rules/ANTI_SKIP_CHECKLIST_V1.md>
+- **Harness Pack v3** — `GIT_BRANCH_POLICY_V1.json`, `GITHUB_IDENTITY_WHOSIA_V1.json`, `WINDOWS_BAT_PS1_HYGIENE_V1.json`, `SCAN_OCR_AND_CURRICULUM_V1.json`, `CSAT_DIGITIZATION_PIPELINE_V1.json`, `CROSS_MODEL_REVIEW_VERIFY_V1.json`, `DRIVE_BACKUP_AND_ARCHIVE_SAFETY_V1.json`, `TASK_ENVELOPE_V1.json` — <https://github.com/WhoSia/dispatch-hub/tree/3723ddd/rules>
 - **Harness Pack v4** (`pickle_only: false`) — `KNOWLEDGE_LOOP_V1.json`, `SLOP_GATE_PARITY_V1.json`, `ARCHIVE_BEFORE_RETIRE_V1.json`, `DESIGN_ANTI_BUSY_V1.json`, `SHORTS_SEASON_3EP_V1.json`
 - **Harness Pack v5** — `EXTERNAL_WORKER_OUTBOX_V1.json`, `VISION_LOWRES_GUARD_V1.json`
 
