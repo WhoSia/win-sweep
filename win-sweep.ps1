@@ -4095,6 +4095,12 @@ function Invoke-WorkSweep {
     if (@($result.items).Count -eq 0) { $lines.Add('  (no WorkSweep targets found)') }
     foreach ($gp in @($result.git_protected)) { $lines.Add(('  [REPORT_ONLY: PROTECTED_GIT_REPO] {0} - work folder under a .git root is never touched' -f [string]$gp)) }
     foreach ($ed in @($result.empty_date_folders)) { $lines.Add(('  [REPORT_ONLY: EMPTY_DATE_DIR] {0} - empty date folder (nothing deleted)' -f [string]$ed)) }
+    foreach ($sl in @($result.stale_locks)) {
+        $lines.Add(('  [REPORT_ONLY: STALE_LOCK] {0} · pid {1} · {2} · age {3:0.0}m - {4}' -f [string]$sl.name, [string]$sl.pid, [string]$sl.reason, [double]$sl.age_minutes, [string]$sl.advice))
+    }
+    foreach ($gd in @($result.git_diagnostics)) {
+        $lines.Add(('  [REPORT_ONLY: GIT_LOCK] {0} · {1} - {2} · safe: {3}' -f [string]$gd.kind, [string]$gd.path, [string]$gd.detail, [string]$gd.advice))
+    }
     if (-not [string]::IsNullOrEmpty([string]$result.sync_root)) {
         $lines.Add(('  [SYNC_FOLDER] {0} ({1}) is cloud-synced - {2} build cache dir(s) {3} (REPORT ONLY, never deleted)' -f [string]$result.sync_root, [string]$result.sync_marker, [int]$result.sync_warning_count, (Format-ByteSize ([long]$result.sync_warning_bytes))))
         foreach ($sw in @($result.sync_warnings)) {
