@@ -4818,6 +4818,17 @@ def _cmd_memory(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_memcheck(args: argparse.Namespace) -> int:
+    with open(args.file, "r", encoding="utf-8-sig") as fh:
+        snap = json.load(fh)
+    result = analyze_memcheck(snap, top_n=args.top)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(render_memcheck_report(result))
+    return 0
+
+
 def _cmd_duplicates(args: argparse.Namespace) -> int:
     groups, errors = find_large_duplicates(
         args.root, min_size=int(args.min_mb * 1024 * 1024), top_n=args.top)
@@ -5047,6 +5058,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     m.add_argument("--crit-free-gib", type=float, default=4.0)
     m.add_argument("--json", action="store_true")
     m.set_defaults(func=_cmd_memory)
+
+    mc = sub.add_parser("memcheck", help="v0.7 read-only RAM pressure + duplicate worker/orphan engine report")
+    mc.add_argument("--file", required=True, help="memory snapshot JSON (RAM fields + processes)")
+    mc.add_argument("--top", type=int, default=DEFAULT_MEMCHECK_TOP)
+    mc.add_argument("--json", action="store_true")
+    mc.set_defaults(func=_cmd_memcheck)
 
     q = sub.add_parser("duplicates", help="large duplicate file candidates")
     q.add_argument("--root", action="append", required=True)
